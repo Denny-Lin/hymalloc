@@ -1,0 +1,217 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+
+   Shows whether the release delay follows the program.
+
+   The program frees a set of blocks, waits, and allocates them again,
+   in three phases:
+
+     fast   the blocks are allocated again after FAST_MS (default 20);
+     slow   the blocks are allocated again after SLOW_MS (default 1500);
+     fast   as the first phase.
+
+   Releasing the blocks in the fast phases only causes page faults, so
+   memory should be kept.  In the slow phase, releasing them soon after
+   free saves memory for most of the wait at a small cost.
+
+   While it waits, the program checks with mincore how many pages of
+   the freed blocks are still resident, without looking at malloc
+   internals.  The time from free until 90% of the pages are gone is
+   the delay that malloc actually used.  A small block is freed and
+   allocated again every 10 ms during the wait, so that free has a
+   chance to release memory.
+
+   With -t N, the program calls malloc_trim (0) every N ms instead, as
+   a fixed policy to compare with.
+
+   One CSV line is printed per cycle:
+
+     label,phase,cycle,time_s,rss_before_reuse_mb,released_pct,
+     release_ms,realloc_ms
+
+   release_ms is -1 if the blocks were not released before reuse.  */
+
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <malloc.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BLOCK_SIZE (120 << 10)   /* Below the default mmap threshold.  */
+#define NBLOCKS 256
+#define TICK_SIZE (68 << 10)
+#define POLL_MS 5
+#define TICK_MS 10
+#define MARGIN 256
+
+static char *blocks[NBLOCKS];
+static char *tick;
+static size_t pagesize;
+
+static double
+now_ms (void)
+{
+  struct timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+static double
+rss_mb (void)
+{
+  char buf[128];
+  int fd = open ("/proc/self/statm", O_RDONLY);
+  if (fd < 0)
+    return 0;
+  ssize_t n = read (fd, buf, sizeof buf - 1);
+  close (fd);
+  if (n <= 0)
+    return 0;
+  buf[n] = '\0';
+  unsigned long size, resident;
+  if (sscanf (buf, "%lu %lu", &size, &resident) != 2)
+    return 0;
+  return (double) resident * pagesize / (1 << 20);
+}
+
+static void *
+xmalloc_touch (size_t size)
+{
+  char *p = malloc (size);
+  if (p == NULL)
+    {
+      perror ("malloc");
+      exit (1);
+    }
+  memset (p, 0x5a, size);
+  return p;
+}
+
+/* Return the share of resident pages, in percent, among the whole
+   pages inside the freed blocks.  */
+static double
+resident_pct (void)
+{
+  unsigned char vec[BLOCK_SIZE / 4096 + 2];
+  size_t resident = 0, total = 0;
+
+  for (int i = 0; i < NBLOCKS; i++)
+    {
+      uintptr_t first = ((uintptr_t) blocks[i] + MARGIN + pagesize - 1)
+                        & ~(pagesize - 1);
+      uintptr_t end = ((uintptr_t) blocks[i] + BLOCK_SIZE - MARGIN)
+                      & ~(pagesize - 1);
+      if (end <= first)
+        continue;
+      size_t n = (end - first) / pagesize;
+      if (mincore ((void *) first, end - first, vec) != 0)
+        continue;
+      for (size_t j = 0; j < n; j++)
+        resident += vec[j] & 1;
+      total += n;
+    }
+  return total ? 100.0 * resident / total : 100.0;
+}
+
+static void
+sleep_ms (double ms)
+{
+  struct timespec ts = { 0, (long) (ms * 1e6) };
+  nanosleep (&ts, NULL);
+}
+
+int
+main (int argc, char **argv)
+{
+  double fast_ms = 20, slow_ms = 1500, phase_s = 8;
+  int trim_ms = 0;
+  const char *label = "run";
+  int opt;
+
+  while ((opt = getopt (argc, argv, "f:s:d:t:l:")) != -1)
+    switch (opt)
+      {
+      case 'f': fast_ms = atof (optarg); break;
+      case 's': slow_ms = atof (optarg); break;
+      case 'd': phase_s = atof (optarg); break;
+      case 't': trim_ms = atoi (optarg); break;
+      case 'l': label = optarg; break;
+      default:
+        fprintf (stderr, "usage: %s [-f fast_ms] [-s slow_ms] "
+                 "[-d phase_s] [-t trim_ms] [-l label]\n", argv[0]);
+        return 2;
+      }
+
+  pagesize = sysconf (_SC_PAGESIZE);
+
+  /* A small allocation after each block keeps the blocks from merging
+     with each other or with the top of the heap.  */
+  void *guards[NBLOCKS + 1];
+  for (int i = 0; i < NBLOCKS; i++)
+    {
+      blocks[i] = xmalloc_touch (BLOCK_SIZE);
+      guards[i] = xmalloc_touch (16);
+    }
+  tick = xmalloc_touch (TICK_SIZE);
+  guards[NBLOCKS] = xmalloc_touch (16);
+
+  const char *phases[] = { "fast1", "slow", "fast2" };
+  double start = now_ms ();
+  double last_trim = start;
+
+  for (int ph = 0; ph < 3; ph++)
+    {
+      double gap = ph == 1 ? slow_ms : fast_ms;
+      double phase_end = now_ms () + phase_s * 1e3;
+
+      for (int cycle = 0; now_ms () < phase_end; cycle++)
+        {
+          for (int i = 0; i < NBLOCKS; i++)
+            free (blocks[i]);
+          double freed = now_ms ();
+          double release_ms = -1, pct = 100, last_tick = freed;
+
+          /* Wait, giving free a chance to run, and watch the pages.  */
+          for (double t = freed; t - freed < gap; t = now_ms ())
+            {
+              if (t - last_tick >= TICK_MS)
+                {
+                  free (tick);
+                  tick = xmalloc_touch (TICK_SIZE);
+                  last_tick = t;
+                }
+              if (trim_ms > 0 && t - last_trim >= trim_ms)
+                {
+                  malloc_trim (0);
+                  last_trim = t;
+                }
+              pct = resident_pct ();
+              if (release_ms < 0 && pct <= 10)
+                release_ms = now_ms () - freed;
+              double left = gap - (now_ms () - freed);
+              sleep_ms (left < POLL_MS ? (left > 0 ? left : 0) : POLL_MS);
+            }
+
+          double rss = rss_mb ();
+          double t0 = now_ms ();
+          for (int i = 0; i < NBLOCKS; i++)
+            blocks[i] = xmalloc_touch (BLOCK_SIZE);
+          double realloc_ms = now_ms () - t0;
+
+          printf ("%s,%s,%d,%.3f,%.1f,%.1f,%.1f,%.2f\n", label, phases[ph],
+                  cycle, (t0 - start) / 1e3, rss, 100 - pct, release_ms,
+                  realloc_ms);
+        }
+    }
+
+  for (int i = 0; i < NBLOCKS; i++)
+    free (blocks[i]);
+  free (tick);
+  for (int i = 0; i <= NBLOCKS; i++)
+    free (guards[i]);
+  return 0;
+}
