@@ -25,23 +25,8 @@ run ()
   tunables=$2
   label=$3
   shift 3
-  docker run --rm \
-    -v "$repo/bench":/bench:ro \
-    -v "$volume":/build \
-    -e GLIBC_TUNABLES="$tunables" \
-    hymalloc-build \
-    sh -c '
-      gcc -O2 -o /tmp/bench /bench/learning-phases.c
-      # testrun.sh does not switch a program that was not linked against
-      # the build tree, so run it through the dynamic linker of the build.
-      libs=/build:/build/math:/build/elf:/build/dlfcn:/build/nss:/build/nis
-      libs=$libs:/build/rt:/build/resolv:/build/mathvec:/build/support
-      libs=$libs:/build/misc:/build/debug:/build/nptl
-      LD_TRACE_LOADED_OBJECTS=1 /build/elf/ld.so --library-path "$libs" \
-        /tmp/bench | grep -q "=> /build/libc.so.6" \
-        || { echo "not using the built libc" >&2; exit 1; }
-      /build/elf/ld.so --library-path "$libs" /tmp/bench "$@"
-    ' sh -l "$label" "$@"
+  "$repo/scripts/run-bench.sh" "$volume" "$tunables" learning-phases \
+    -l "$label" "$@"
 }
 
 echo "label,phase,cycle,time_s,rss_before_reuse_mb,released_pct,release_ms,realloc_ms"

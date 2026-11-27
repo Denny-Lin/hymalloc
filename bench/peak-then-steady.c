@@ -17,6 +17,18 @@
 
      label,total_s,steady_ops_per_s,steady_rss_mb,max_rss_mb
 
+   and one line per cycle on standard error:
+
+     cycle,label,cycle,peak_s,peak_minflt,steady_ops_per_s,steady_rss_mb,
+       end_rss_mb,steady_minflt
+
+   where peak_s is the time of the peak phase, steady_rss_mb the mean
+   resident set size over the steady phase, end_rss_mb the resident set
+   size at its end, and the minflt fields the number of minor page
+   faults in each phase.  With -i, the <trim> lines that a glibc build with
+   diagnostics adds to malloc_info are printed as well, at the start
+   and at the end of each steady phase.
+
    With -t N, the main loop calls malloc_trim (0) every N ms, which is
    what a program can do today to get the same memory back.  */
 
@@ -30,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -104,6 +117,38 @@ random_size (unsigned int *seed)
   return size < MAX_SIZE ? size : MAX_SIZE;
 }
 
+static long
+minor_faults (void)
+{
+  struct rusage ru;
+  getrusage (RUSAGE_SELF, &ru);
+  return ru.ru_minflt;
+}
+
+/* Print the <trim> lines of the main arena in malloc_info.  */
+static void
+print_trim_info (const char *label, int cycle, const char *when)
+{
+  char *buf;
+  size_t len;
+  FILE *f = open_memstream (&buf, &len);
+  if (f == NULL)
+    return;
+  malloc_info (0, f);
+  fclose (f);
+
+  char *save;
+  for (char *line = strtok_r (buf, "\n", &save); line != NULL;
+       line = strtok_r (NULL, "\n", &save))
+    {
+      if (strncmp (line, "</heap>", 7) == 0)
+        break;
+      if (strncmp (line, "<trim", 5) == 0)
+        fprintf (stderr, "info,%s,%d,%s,%s\n", label, cycle, when, line);
+    }
+  free (buf);
+}
+
 static void *
 xmalloc_touch (size_t size)
 {
@@ -127,11 +172,13 @@ main (int argc, char **argv)
   int trim_ms = 0;
   unsigned int seed = 1;
   const char *label = "run";
+  bool info = false;
   int opt;
 
-  while ((opt = getopt (argc, argv, "p:w:s:c:t:r:l:")) != -1)
+  while ((opt = getopt (argc, argv, "p:w:s:c:t:r:l:i")) != -1)
     switch (opt)
       {
+      case 'i': info = true; break;
       case 'p': peak_mb = strtoul (optarg, NULL, 0); break;
       case 'w': working_mb = strtoul (optarg, NULL, 0); break;
       case 's': steady_s = strtod (optarg, NULL); break;
@@ -142,7 +189,7 @@ main (int argc, char **argv)
       default:
         fprintf (stderr, "usage: %s [-p peak_mb] [-w working_mb] "
                  "[-s steady_s] [-c cycles] [-t trim_ms] [-r seed] "
-                 "[-l label]\n", argv[0]);
+                 "[-l label] [-i]\n", argv[0]);
         return 2;
       }
 
@@ -170,6 +217,8 @@ main (int argc, char **argv)
     {
       /* Peak.  The objects pinned in the previous cycle are freed once
          the new peak is reached.  */
+      double peak_start = now ();
+      long peak_faults0 = minor_faults ();
       for (size_t i = 0; i < npeak; i++)
         peak[i] = xmalloc_touch (random_size (&seed));
       for (size_t i = 0; i < npins; i++)
@@ -180,8 +229,16 @@ main (int argc, char **argv)
           pins[npins++] = peak[i];
         else
           free (peak[i]);
+      double peak_time = now () - peak_start;
+      long peak_faults = minor_faults () - peak_faults0;
 
       /* Steady.  */
+      if (info)
+        print_trim_info (label, c, "start");
+      unsigned long rss_sum0 = atomic_load (&steady_rss_sum);
+      unsigned long rss_samples0 = atomic_load (&steady_rss_samples);
+      unsigned long ops0 = steady_ops;
+      long faults0 = minor_faults ();
       atomic_store (&in_steady, true);
       double t0 = now ();
       double last_trim = t0;
@@ -201,8 +258,22 @@ main (int argc, char **argv)
               last_trim = t;
             }
         }
-      steady_time += now () - t0;
+      double cycle_time = now () - t0;
+      steady_time += cycle_time;
       atomic_store (&in_steady, false);
+      long faults = minor_faults () - faults0;
+      unsigned long rss_end = read_rss ();
+      unsigned long samples = (atomic_load (&steady_rss_samples)
+                               - rss_samples0);
+      double rss_mean = (samples
+                         ? (double) (atomic_load (&steady_rss_sum)
+                                     - rss_sum0) / samples
+                         : 0);
+      fprintf (stderr, "cycle,%s,%d,%.3f,%ld,%.0f,%.1f,%.1f,%ld\n", label,
+               c, peak_time, peak_faults, (steady_ops - ops0) / cycle_time,
+               rss_mean / (1 << 20), (double) rss_end / (1 << 20), faults);
+      if (info)
+        print_trim_info (label, c, "end");
     }
 
   double total = now () - start;
@@ -210,7 +281,9 @@ main (int argc, char **argv)
   pthread_join (thr, NULL);
 
   unsigned long samples = atomic_load (&steady_rss_samples);
-  double steady_rss = samples ? (double) atomic_load (&steady_rss_sum) / samples : 0;
+  double steady_rss = (samples
+                       ? (double) atomic_load (&steady_rss_sum) / samples
+                       : 0);
   printf ("%s,%.3f,%.0f,%.1f,%.1f\n", label, total,
           steady_ops / steady_time, steady_rss / (1 << 20),
           (double) atomic_load (&max_rss) / (1 << 20));
