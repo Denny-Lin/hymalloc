@@ -8,7 +8,12 @@
 # the geometric mean over its cases of the median time relative to
 # upstream.  Maximum resident set sizes are compared the same way.
 #
-# Usage: summarize-glibc-benchtests.py OUT_DIR
+# Usage: summarize-glibc-benchtests.py OUT_DIR [BASE]
+#
+# BASE is the configuration that the others are compared with,
+# upstream by default.  patched-off runs the same build as the patched
+# configurations, so it separates the cost of the feature from the
+# differences between builds.
 
 import glob
 import json
@@ -44,6 +49,8 @@ def median(data, config, name, field):
 
 def main():
     data = load(sys.argv[1])
+    ref = sys.argv[2] if len(sys.argv) > 2 else "upstream"
+    others = [c for c in CONFIGS if c != ref]
     names = sorted({n for _, n in data})
 
     units = sorted({t for t in TIMING})
@@ -67,18 +74,18 @@ def main():
 
     print()
     print("bench-malloc-simple, geometric mean of the median time relative"
-          " to upstream:")
+          f" to {ref}:")
     print()
-    print("| Block size | " + " | ".join(CONFIGS[1:]) + " |")
-    print("| ---: |" + " ---: |" * len(CONFIGS[1:]))
+    print("| Block size | " + " | ".join(others) + " |")
+    print("| ---: |" + " ---: |" * len(others))
     simple = sorted((n for n in names if "simple" in n),
                     key=lambda n: int(n.split("-")[-1].split(".")[0]))
     for name in simple:
         cells = [name.split("-")[-1].split(".")[0]]
-        for c in CONFIGS[1:]:
+        for c in others:
             logs = []
-            for field in data.get(("upstream", name), {}):
-                base = median(data, "upstream", name, field)
+            for field in data.get((ref, name), {}):
+                base = median(data, ref, name, field)
                 value = median(data, c, name, field)
                 if field.endswith("_time") and base > 0 and value > 0:
                     logs.append(math.log(value / base))
@@ -89,18 +96,18 @@ def main():
     print()
     print("| Configuration | Time, all sizes | Max RSS |")
     print("| --- | ---: | ---: |")
-    for c in CONFIGS[1:]:
+    for c in others:
         t_logs, r_logs = [], []
         for name in simple:
-            fields = data.get(("upstream", name), {})
+            fields = data.get((ref, name), {})
             for field in fields:
                 if not field.endswith("_time"):
                     continue
-                base = median(data, "upstream", name, field)
+                base = median(data, ref, name, field)
                 value = median(data, c, name, field)
                 if base > 0 and value > 0:
                     t_logs.append(math.log(value / base))
-            base = median(data, "upstream", name, "max_rss")
+            base = median(data, ref, name, "max_rss")
             value = median(data, c, name, "max_rss")
             if base > 0 and value > 0:
                 r_logs.append(math.log(value / base))
