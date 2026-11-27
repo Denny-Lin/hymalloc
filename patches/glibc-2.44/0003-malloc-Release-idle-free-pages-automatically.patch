@@ -1,4 +1,4 @@
-From d25a0483ab8bfe4b213008bc3c38cc14eae2b4d9 Mon Sep 17 00:00:00 2001
+From 86f7ffc525e14438d8c21959fcb37c6a824995fc Mon Sep 17 00:00:00 2001
 From: Hungyu Lin <dennylin0707@gmail.com>
 Date: Thu, 26 Nov 2026 14:25:10 -0800
 Subject: [PATCH 3/3] malloc: Release idle free pages automatically
@@ -35,17 +35,21 @@ eight pages of a free chunk, once a second.
 
 Each release attempt may only spend the budget for the time since the
 previous one, including the time to look for idle chunks, which also
-bounds how long it holds the arena lock.  Attempts are spaced so that
-looking for idle chunks takes at most a quarter of the budget.  A
-pause of the program counts for at most two seconds.  If madvise
-fails, for instance on locked pages, the chunk is tried again later.
-If the clock cannot be read, nothing is recorded or released, and
-errno is left unchanged.
+bounds how long it holds the arena lock.  When an attempt runs out of
+its allowance in the middle of a bin, the next one looks at that bin
+from its other end.  Attempts are spaced so that looking for idle
+chunks takes at most a quarter of the budget.  A pause of the program
+counts for at most two seconds.  If madvise fails, for instance on a
+locked page, the chunk is tried again later.  If the clock cannot be
+read, nothing is recorded or released, and errno is left unchanged.
 
 The default value 0 keeps the current behavior.  The feature is off
 with glibc.malloc.hugetlb=2, since such memory cannot be released one
-page at a time.  Like malloc_trim, pages are released at the base page
-size, which splits transparent huge pages that are only partly free.
+page at a time, and has no effect on Hurd, where madvise does nothing.
+Like malloc_trim, pages are released at the base page size, which
+splits transparent huge pages that are only partly free.  A chunk in
+the middle of a bin whose ends both hold more released chunks than
+the largest allowance can look at is only found once the bin changes.
 
 A new probe, memory_trim_delay, reports changes of the delay.
 
@@ -54,20 +58,22 @@ shows no regressions, also with glibc.malloc.trim_overhead=1000 set for
 every test, and with malloc.c built with MALLOC_DEBUG=1 and that
 setting.  The new test tst-malloc-trim-overhead checks with mincore
 that idle pages are released, and tst-malloc-trim-overhead-mlock that
-pages which could not be released while locked are released once they
-are unlocked.
+a block that madvise could only partly release, because one of its
+pages was locked, is released once the page is unlocked.  The Hurd
+replacement of madvise was checked by building malloc.c for Linux with
+it, since no Hurd toolchain was available.
 
 Signed-off-by: Hungyu Lin <dennylin0707@gmail.com>
 ---
  elf/dl-tunables.list                    |   5 +
  malloc/Makefile                         |  33 +-
  malloc/arena.c                          |   7 +
- malloc/malloc.c                         | 562 ++++++++++++++++++++++++
- malloc/tst-malloc-trim-overhead-mlock.c | 108 +++++
+ malloc/malloc.c                         | 576 ++++++++++++++++++++++++
+ malloc/tst-malloc-trim-overhead-mlock.c | 111 +++++
  malloc/tst-malloc-trim-overhead.c       | 109 +++++
  manual/probes.texi                      |  15 +
  manual/tunables.texi                    |  16 +
- 8 files changed, 853 insertions(+), 2 deletions(-)
+ 8 files changed, 870 insertions(+), 2 deletions(-)
  create mode 100644 malloc/tst-malloc-trim-overhead-mlock.c
  create mode 100644 malloc/tst-malloc-trim-overhead.c
 
@@ -201,7 +207,7 @@ index 1ed419a3..9e3f9210 100644
  
  /* Managing heaps and arenas (for concurrent threads) */
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index d4c3384c..b7db5fba 100644
+index fe570d56..f4dbb0f2 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -246,6 +246,9 @@
@@ -218,7 +224,7 @@ index d4c3384c..b7db5fba 100644
  					       mchunkptr, INTERNAL_SIZE_T,
  					       mchunkptr, INTERNAL_SIZE_T);
  static void _int_free_maybe_trim (mstate, INTERNAL_SIZE_T);
-+static bool release_free_pages (mchunkptr, INTERNAL_SIZE_T, size_t, size_t);
++static int release_free_pages (mchunkptr, INTERNAL_SIZE_T, size_t, size_t);
  static void*  _int_realloc(mstate, mchunkptr, INTERNAL_SIZE_T,
  			   INTERNAL_SIZE_T);
  static void*  _int_memalign(mstate, size_t, size_t);
@@ -273,7 +279,7 @@ index d4c3384c..b7db5fba 100644
  /*
     NONCONTIGUOUS_BIT indicates that MORECORE does not return contiguous
     regions.  Otherwise, contiguity is exploited in merging together,
-@@ -1589,6 +1637,40 @@ struct malloc_state
+@@ -1589,6 +1637,42 @@ struct malloc_state
    /* Memory allocated from the system in this arena.  */
    INTERNAL_SIZE_T system_mem;
    INTERNAL_SIZE_T max_system_mem;
@@ -293,8 +299,10 @@ index d4c3384c..b7db5fba 100644
 +  /* Time of the last measurement of the fault cost on memory that the
 +     program uses again, in milliseconds.  0 if there has been none.  */
 +  uint64_t trim_last_sample;
-+  /* Next bin to look at for idle chunks.  */
++  /* Next bin to look at for idle chunks, and whether to look at it from
++     its first chunk rather than from its last one.  */
 +  int trim_next_bin;
++  bool trim_from_front;
 +  /* Shortest time between two attempts to release pages, in
 +     milliseconds, so that looking for idle chunks takes at most a
 +     quarter of the budget.  */
@@ -314,7 +322,7 @@ index d4c3384c..b7db5fba 100644
  };
  
  struct malloc_par
-@@ -1599,6 +1681,9 @@ struct malloc_par
+@@ -1599,6 +1683,9 @@ struct malloc_par
    INTERNAL_SIZE_T mmap_threshold;
    INTERNAL_SIZE_T arena_test;
    INTERNAL_SIZE_T arena_max;
@@ -324,7 +332,7 @@ index d4c3384c..b7db5fba 100644
  
    /* Transparent Large Page support.  */
    enum thp_mode_t thp_mode;
-@@ -1753,6 +1838,455 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
+@@ -1753,6 +1840,467 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
  #endif
  }
  
@@ -721,18 +729,22 @@ index d4c3384c..b7db5fba 100644
 +
 +  /* Look at the bins that can hold chunks of TRIM_MIN_SIZE bytes or
 +     more, going on from where the last attempt stopped.  If the
-+     allowance runs out before the end of a bin, the next attempt starts
-+     with the same bin again.  Because of trim_search_wait, its
-+     allowance is then four times the time spent looking, or the
-+     allowance for TRIM_PAUSE_MAX if that is less, so that it gets
-+     further.  */
++     allowance runs out before the end of a bin, the next attempt looks
++     at the same bin again, from its other end.  Because of
++     trim_search_wait, its allowance is then four times the time spent
++     looking, or the allowance for TRIM_PAUSE_MAX if that is less.  A
++     chunk in the middle of a bin whose ends both hold more released
++     chunks than that can look at is only found once the bin changes.  */
 +  const int first = largebin_index (TRIM_MIN_SIZE);
 +  for (int n = NBINS - first + 1; n > 0 && spent < allowance; n--)
 +    {
 +      mbinptr bin = bin_at (av, av->trim_next_bin);
++      bool front = av->trim_from_front;
 +      mchunkptr p;
 +
-+      for (p = last (bin); p != bin && spent < allowance; p = p->bk)
++      for (p = front ? bin->fd : bin->bk;
++	   p != bin && spent < allowance;
++	   p = front ? p->fd : p->bk)
 +	{
 +	  if (++looked % TRIM_CLOCK_CHUNKS == 0)
 +	    {
@@ -751,8 +763,12 @@ index d4c3384c..b7db5fba 100644
 +	    continue;
 +
 +	  trim_update_spent (start, allowance, &spent);
++	  if (spent >= allowance)
++	    break;
++
++	  /* If madvise failed, the chunk is tried again later.  */
 +	  uint64_t release_start = spent;
-+	  if (release_free_pages (p, size, TRIM_KEEP, ps))
++	  if (release_free_pages (p, size, TRIM_KEEP, ps) > 0)
 +	    trim_record_set (p, freed, true);
 +	  trim_update_spent (start, allowance, &spent);
 +	  madvise_time += spent - release_start;
@@ -761,10 +777,14 @@ index d4c3384c..b7db5fba 100644
 +      trim_update_spent (start, allowance, &spent);
 +
 +      /* If the allowance ran out before the end of the bin, start with
-+	 the same bin next time.  */
++	 the same bin next time, from its other end.  */
 +      if (p != bin)
-+	break;
++	{
++	  av->trim_from_front = !front;
++	  break;
++	}
 +
++      av->trim_from_front = false;
 +      av->trim_next_bin = trim_next_bin (av->trim_next_bin, first);
 +    }
 +
@@ -780,7 +800,7 @@ index d4c3384c..b7db5fba 100644
  /* ------------------- Support for multiple arenas -------------------- */
  #include "arena.c"
  
-@@ -3705,6 +4239,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3705,6 +4253,9 @@ _int_malloc (mstate av, size_t bytes)
                victim == av->last_remainder &&
                (unsigned long) (size) > (unsigned long) (nb + MINSIZE))
              {
@@ -790,7 +810,7 @@ index d4c3384c..b7db5fba 100644
                /* split and reattach remainder */
                remainder_size = size - nb;
                remainder = chunk_at_offset (victim, nb);
-@@ -3736,6 +4273,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3736,6 +4287,9 @@ _int_malloc (mstate av, size_t bytes)
  
            if (size == nb)
              {
@@ -800,7 +820,7 @@ index d4c3384c..b7db5fba 100644
                set_inuse_bit_at_offset (victim, size);
                if (av != &main_arena)
  		set_non_main_arena (victim);
-@@ -3850,6 +4390,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3850,6 +4404,9 @@ _int_malloc (mstate av, size_t bytes)
                remainder_size = size - nb;
                unlink_chunk (av, victim);
  
@@ -810,7 +830,7 @@ index d4c3384c..b7db5fba 100644
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -3952,6 +4495,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3952,6 +4509,9 @@ _int_malloc (mstate av, size_t bytes)
                /* unlink */
                unlink_chunk (av, victim);
  
@@ -820,7 +840,7 @@ index d4c3384c..b7db5fba 100644
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -4204,6 +4750,9 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
+@@ -4204,6 +4764,9 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
        set_head(p, size | PREV_INUSE);
        set_foot(p, size);
  
@@ -830,7 +850,7 @@ index d4c3384c..b7db5fba 100644
        check_free_chunk(av, p);
      }
    else
-@@ -4248,6 +4797,11 @@ _int_free_maybe_trim (mstate av, INTERNAL_SIZE_T size)
+@@ -4248,6 +4811,11 @@ _int_free_maybe_trim (mstate av, INTERNAL_SIZE_T size)
  	  heap_trim (heap, mp_.top_pad);
  	}
  
@@ -842,7 +862,7 @@ index d4c3384c..b7db5fba 100644
        __set_errno (err);
      }
  }
-@@ -4807,6 +5361,14 @@ do_set_mxfast (size_t value)
+@@ -4812,6 +5380,14 @@ do_set_mxfast (size_t value)
    return 1;
  }
  
@@ -859,11 +879,11 @@ index d4c3384c..b7db5fba 100644
  get_dl_thp_mode (void)
 diff --git a/malloc/tst-malloc-trim-overhead-mlock.c b/malloc/tst-malloc-trim-overhead-mlock.c
 new file mode 100644
-index 00000000..1ad379d2
+index 00000000..e6519cd6
 --- /dev/null
 +++ b/malloc/tst-malloc-trim-overhead-mlock.c
-@@ -0,0 +1,108 @@
-+/* Test that free pages that cannot be released are tried again later.
+@@ -0,0 +1,111 @@
++/* Test that free pages that cannot all be released are tried again.
 +   Copyright The GNU Toolchain Authors.
 +   This file is part of the GNU C Library.
 +
@@ -940,25 +960,28 @@ index 00000000..1ad379d2
 +      guards[i] = xmalloc (16);
 +    }
 +
-+  /* MADV_DONTNEED fails on locked pages.  Keep the address of the
-+     block, without a memory tag, to look at its pages once it is
-+     freed.  */
-+  if (mlock (blocks[0], size) != 0)
-+    FAIL_UNSUPPORTED ("mlock: %m");
++  /* Lock one page in the middle of the block.  MADV_DONTNEED fails
++     when it reaches that page, after it has released the pages before
++     it.  Keep the address of the block, without a memory tag, to look
++     at its pages once it is freed.  */
 +  char *locked = support_ptr_after_free (blocks[0]);
++  char *page = locked + (BLOCK_PAGES / 2) * getpagesize ();
++  if (mlock (page, getpagesize ()) != 0)
++    FAIL_UNSUPPORTED ("mlock: %m");
 +  free (blocks[0]);
 +
 +  /* Wait for longer than the longest trim delay, then free another
-+     large block.  The locked pages cannot be released.  */
++     large block.  The locked page and the pages after it cannot be
++     released.  */
 +  sleep (3);
 +  free (blocks[1]);
 +  TEST_VERIFY (resident_pages (locked + BLOCK_MARGIN,
 +			       size - 2 * BLOCK_MARGIN) > 0);
 +
-+  /* Once they are unlocked, they are released at the next chance.  The
-+     wait is long enough for the next attempt even with the longest
-+     trim delay.  */
-+  TEST_COMPARE (munlock (locked, size), 0);
++  /* Once the page is unlocked, the block is released at the next
++     chance.  The wait is long enough for the next attempt even with
++     the longest trim delay.  */
++  TEST_COMPARE (munlock (page, getpagesize ()), 0);
 +  sleep (2);
 +  free (blocks[2]);
 +  TEST_COMPARE (resident_pages (locked + BLOCK_MARGIN,

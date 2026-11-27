@@ -28,7 +28,7 @@ proposed upstream.
 | Patch | Change |
 | --- | --- |
 | 0001 | Factor out page release from `mtrim`, no functional change |
-| 0002 | `malloc_trim` no longer counts a failed `madvise` as a release |
+| 0002 | Let the page release helper report a failed `madvise`, no functional change |
 | 0003 | Release idle free pages, with the tunable, manual and tests |
 
 ## Build
