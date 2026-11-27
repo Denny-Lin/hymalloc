@@ -1,0 +1,46 @@
+From ff62bff8f999dca8bb15d4a0c887f660cb74c48d Mon Sep 17 00:00:00 2001
+From: Hungyu Lin <dennylin0707@gmail.com>
+Date: Thu, 26 Nov 2026 17:53:48 -0800
+Subject: [PATCH 2/3] malloc: Do not count failed madvise as released in
+ malloc_trim
+
+malloc_trim returns 1 if memory was released, but mtrim counted every
+madvise call as a release, even one that failed, for instance on
+locked pages, where MADV_DONTNEED fails with EINVAL.  Let
+release_free_pages report whether madvise succeeded.
+
+The next patch also relies on this to know which chunks have really
+been released.
+
+Signed-off-by: Hungyu Lin <dennylin0707@gmail.com>
+---
+ malloc/malloc.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/malloc/malloc.c b/malloc/malloc.c
+index 7c439960..d4c3384c 100644
+--- a/malloc/malloc.c
++++ b/malloc/malloc.c
+@@ -4451,7 +4451,8 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
+ /* Return the whole pages of PAGESIZE bytes inside free chunk P of SIZE
+    bytes to the system.  The first SKIP bytes of the chunk are kept,
+    because they hold the chunk header and the bin links.  Return true
+-   if any memory was returned.  */
++   if any memory was returned, and false if there was none or madvise
++   failed, for instance because the pages are locked.  */
+ static bool
+ release_free_pages (mchunkptr p, INTERNAL_SIZE_T size, size_t skip,
+ 		    size_t pagesize)
+@@ -4477,8 +4478,7 @@ release_free_pages (mchunkptr p, INTERNAL_SIZE_T size, size_t skip,
+   /* When debugging we simulate destroying the memory content.  */
+   memset (paligned_mem, 0x89, size & ~psm1);
+ #endif
+-  __madvise (paligned_mem, size & ~psm1, MADV_DONTNEED);
+-  return true;
++  return __madvise (paligned_mem, size & ~psm1, MADV_DONTNEED) == 0;
+ }
+ 
+ static int
+-- 
+2.50.1 (Apple Git-155)
+
