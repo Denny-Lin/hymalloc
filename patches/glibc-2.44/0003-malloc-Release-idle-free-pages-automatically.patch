@@ -1,4 +1,4 @@
-From 04722b4627c1ec658bf2af2467a5081dd1a6a532 Mon Sep 17 00:00:00 2001
+From 8ef6455ccd78b1f26ed33652dd514fee48f67dab Mon Sep 17 00:00:00 2001
 From: Hungyu Lin <dennylin0707@gmail.com>
 Date: Thu, 26 Nov 2026 14:25:10 -0800
 Subject: [PATCH 3/3] malloc: Release idle free pages automatically
@@ -75,13 +75,13 @@ Signed-off-by: Hungyu Lin <dennylin0707@gmail.com>
 ---
  elf/dl-tunables.list                    |   5 +
  malloc/Makefile                         |  33 +-
- malloc/arena.c                          |   7 +
- malloc/malloc.c                         | 760 +++++++++++++++++++++++-
+ malloc/arena.c                          |  12 +
+ malloc/malloc.c                         | 763 +++++++++++++++++++++++-
  malloc/tst-malloc-trim-overhead-mlock.c | 111 ++++
  malloc/tst-malloc-trim-overhead.c       | 109 ++++
  manual/probes.texi                      |  15 +
  manual/tunables.texi                    |  16 +
- 8 files changed, 1053 insertions(+), 3 deletions(-)
+ 8 files changed, 1061 insertions(+), 3 deletions(-)
  create mode 100644 malloc/tst-malloc-trim-overhead-mlock.c
  create mode 100644 malloc/tst-malloc-trim-overhead.c
 
@@ -183,7 +183,7 @@ index 72aa77af..6b4f75af 100644
  CPPFLAGS-malloc.c += -DUSE_TCACHE=1
  # Uncomment this for test releases.  For public releases it is too expensive.
 diff --git a/malloc/arena.c b/malloc/arena.c
-index 1ed419a3..9e3f9210 100644
+index 1ed419a3..76008a8b 100644
 --- a/malloc/arena.c
 +++ b/malloc/arena.c
 @@ -240,6 +240,7 @@ TUNABLE_CALLBACK_FNDECL (set_tcache_max, size_t)
@@ -214,8 +214,30 @@ index 1ed419a3..9e3f9210 100644
  }
  
  /* Managing heaps and arenas (for concurrent threads) */
+@@ -536,9 +543,11 @@ heap_trim (heap_info *heap, size_t pad)
+ 	aligned_heap_area = NULL;
+       __munmap (heap, max_size);
+       heap = prev_heap;
++      INTERNAL_SIZE_T free_size = 0;
+       if (!prev_inuse (p)) /* consolidate backward */
+         {
+           p = prev_chunk (p);
++          free_size = chunksize (p);
+           unlink_chunk (ar_ptr, p);
+         }
+       assert (((unsigned long) ((char *) p + new_size) & (heap->pagesize - 1))
+@@ -546,6 +555,9 @@ heap_trim (heap_info *heap, size_t pad)
+       assert (((char *) p + new_size) == ((char *) heap + heap->size));
+       top (ar_ptr) = top_chunk = p;
+       set_head (top_chunk, new_size | PREV_INUSE);
++      /* A free chunk that becomes the top chunk may have released pages.  */
++      if (__glibc_unlikely (trim_enabled ()) && free_size != 0)
++        trim_note_top (ar_ptr, p, free_size);
+       /*check_chunk(ar_ptr, top_chunk);*/
+     }
+ 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index fe570d56..fc6c6b0a 100644
+index fe570d56..9cc505ba 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -246,6 +246,9 @@
@@ -1093,21 +1115,24 @@ index fe570d56..fc6c6b0a 100644
            unlink_chunk (av, next);
          }
  
-@@ -4366,6 +5105,13 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4366,6 +5105,16 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
        /* Mark remainder as inuse so free() won't complain */
        set_inuse_bit_at_offset (remainder, remainder_size);
        _int_free_merge_chunk (av, remainder, chunksize (remainder));
 +
 +      /* Free gave the remainder a new record.  If it is still the part of
 +         the next chunk that stayed free, it had been free for longer, so
-+         give it back its old record.  */
++         give it back its old time.  Free may have written to its pages,
++         for perturb or to measure the fault cost, so it is not taken for
++         released; the next attempt releases it again, which costs little
++         for pages that are still released.  */
 +      if (trim_kept && remainder != av->top
 +          && chunksize (remainder) == remainder_size)
-+        trim_record_set (remainder, trim_freed, trim_released);
++        trim_record_set (remainder, trim_freed, false);
      }
  
    check_inuse_chunk (av, newp);
-@@ -4505,7 +5251,11 @@ mtrim (mstate av, size_t pad)
+@@ -4505,7 +5254,11 @@ mtrim (mstate av, size_t pad)
        }
  
  #ifndef MORECORE_CANNOT_TRIM
@@ -1120,7 +1145,7 @@ index fe570d56..fc6c6b0a 100644
  
  #else
    return result;
-@@ -4812,6 +5562,14 @@ do_set_mxfast (size_t value)
+@@ -4812,6 +5565,14 @@ do_set_mxfast (size_t value)
    return 1;
  }
  
