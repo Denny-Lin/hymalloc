@@ -40,7 +40,15 @@ scripts/glibc-build.sh ../glibc glibc-build
 scripts/glibc-build.sh ../glibc glibc-build subdirs=malloc check
 ```
 
-Programs run against the new glibc with `testrun.sh` in the build tree.
+To run a program against the new glibc, start it through the dynamic
+linker of the build tree, as `scripts/bench.sh` does:
+
+```sh
+/build/elf/ld.so --library-path /build:/build/elf:/build/nptl ./program
+```
+
+`testrun.sh` in the build tree only works for programs linked against
+the build tree; other programs keep using the system glibc.
 
 ## How it works
 
@@ -93,9 +101,8 @@ of it, and keeps working with 64 MB. Mean of three rounds.
 | `malloc_trim` every 1 s | 317 MB | 582k |
 
 Here a fixed `malloc_trim` every second does better than the learned
-delay, and the 5% run costs more than its budget. Each release attempt
-walks the bins again, past chunks that were already released, and with
-thousands of free chunks that walk takes much of the budget.
+delay, and the 5% run costs more than its budget. The cause is not
+measured yet.
 
 ## Limits
 
