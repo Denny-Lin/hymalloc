@@ -109,6 +109,11 @@ measured yet.
 
 - Memory is released inside `free`. A program that stops freeing
   memory keeps it until its next large `free` or `malloc_trim`.
+- The budget is per arena and covers releasing pages and the page
+  faults on them. It does not cover the time `free` and `malloc` spend
+  recording when large chunks became free, nor costs to other threads
+  such as TLB flushes, so a program can slow down by more than the
+  budget.
 - With `glibc.malloc.hugetlb=2` the feature is off.
 - Like `malloc_trim`, pages are released at the base page size, which
   splits transparent huge pages that are only partly free.
