@@ -1,4 +1,4 @@
-From 8dbf89608a625e10386b79b8f6ad5a9d18f6448a Mon Sep 17 00:00:00 2001
+From 04722b4627c1ec658bf2af2467a5081dd1a6a532 Mon Sep 17 00:00:00 2001
 From: Hungyu Lin <dennylin0707@gmail.com>
 Date: Thu, 26 Nov 2026 14:25:10 -0800
 Subject: [PATCH 3/3] malloc: Release idle free pages automatically
@@ -76,12 +76,12 @@ Signed-off-by: Hungyu Lin <dennylin0707@gmail.com>
  elf/dl-tunables.list                    |   5 +
  malloc/Makefile                         |  33 +-
  malloc/arena.c                          |   7 +
- malloc/malloc.c                         | 707 ++++++++++++++++++++++++
+ malloc/malloc.c                         | 760 +++++++++++++++++++++++-
  malloc/tst-malloc-trim-overhead-mlock.c | 111 ++++
  malloc/tst-malloc-trim-overhead.c       | 109 ++++
  manual/probes.texi                      |  15 +
  manual/tunables.texi                    |  16 +
- 8 files changed, 1001 insertions(+), 2 deletions(-)
+ 8 files changed, 1053 insertions(+), 3 deletions(-)
  create mode 100644 malloc/tst-malloc-trim-overhead-mlock.c
  create mode 100644 malloc/tst-malloc-trim-overhead.c
 
@@ -215,7 +215,7 @@ index 1ed419a3..9e3f9210 100644
  
  /* Managing heaps and arenas (for concurrent threads) */
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index fe570d56..c4f2aeb9 100644
+index fe570d56..fc6c6b0a 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -246,6 +246,9 @@
@@ -350,7 +350,7 @@ index fe570d56..c4f2aeb9 100644
  
    /* Transparent Large Page support.  */
    enum thp_mode_t thp_mode;
-@@ -1753,6 +1850,574 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
+@@ -1753,6 +1850,592 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
  #endif
  }
  
@@ -591,6 +591,8 @@ index fe570d56..c4f2aeb9 100644
 +  const size_t ps = GLRO (dl_pagesize);
 +  uintptr_t start = ALIGN_UP ((uintptr_t) p + TRIM_KEEP, ps);
 +  uintptr_t end = ALIGN_DOWN ((uintptr_t) p + size, ps);
++  if (end <= start)
++    return;
 +
 +  /* The range kept so far may lie partly outside the top chunk by now.  */
 +  uintptr_t top = (uintptr_t) av->top;
@@ -605,9 +607,24 @@ index fe570d56..c4f2aeb9 100644
 +  av->trim_top_freed = freed;
 +}
 +
++/* Make the range of released pages of the top chunk of arena AV lie
++   inside the top chunk, after the top chunk has shrunk or moved, so
++   that memory obtained from the system again is not taken for it.  */
++static void
++trim_clamp_top (mstate av)
++{
++  uintptr_t top = (uintptr_t) av->top;
++
++  av->trim_top_start = MAX (av->trim_top_start, top);
++  av->trim_top_end = MIN (av->trim_top_end, top + chunksize (av->top));
++  if (av->trim_top_start >= av->trim_top_end)
++    av->trim_top_start = av->trim_top_end = 0;
++}
++
 +/* The first NB bytes of the top chunk VICTIM of arena AV are being
 +   allocated.  Count the pages among them that had been released while
-+   they were part of a free chunk, as trim_note_alloc does.  */
++   they were part of a free chunk, as trim_note_alloc does.  Each page
++   is counted once, by the first allocation that touches it.  */
 +static void
 +trim_note_top_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T nb)
 +{
@@ -615,8 +632,9 @@ index fe570d56..c4f2aeb9 100644
 +  uintptr_t start = MAX (av->trim_top_start, (uintptr_t) victim);
 +  uintptr_t end = MIN (av->trim_top_end, (uintptr_t) victim + nb);
 +
-+  /* The rest of the top chunk starts after this allocation.  */
-+  av->trim_top_start = MAX (av->trim_top_start, (uintptr_t) victim + nb);
++  /* Leave out the page in which this allocation ends.  */
++  av->trim_top_start = MAX (av->trim_top_start,
++			    ALIGN_UP ((uintptr_t) victim + nb, ps));
 +  if (start >= end)
 +    return;
 +
@@ -625,7 +643,7 @@ index fe570d56..c4f2aeb9 100644
 +  if (!trim_now (&now) || now < freed)
 +    return;
 +
-+  uint32_t pages = (end - start + ps - 1) / ps;
++  uint32_t pages = (ALIGN_UP (end, ps) - ALIGN_DOWN (start, ps)) / ps;
 +  int i = 0;
 +  while (i < TRIM_BUCKETS - 1 && now - freed >= (2U << i))
 +    i++;
@@ -925,7 +943,21 @@ index fe570d56..c4f2aeb9 100644
  /* ------------------- Support for multiple arenas -------------------- */
  #include "arena.c"
  
-@@ -3705,6 +4370,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -2534,6 +3217,13 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+   /* check that one of the above allocation paths succeeded */
+   if ((unsigned long) (size) >= (unsigned long) (nb + MINSIZE))
+     {
++      if (__glibc_unlikely (trim_enabled ()))
++        {
++          trim_clamp_top (av);
++          if (av->trim_top_start < av->trim_top_end)
++            trim_note_top_alloc (av, p, nb);
++        }
++
+       remainder_size = size - nb;
+       remainder = chunk_at_offset (p, nb);
+       av->top = remainder;
+@@ -3705,6 +4395,9 @@ _int_malloc (mstate av, size_t bytes)
                victim == av->last_remainder &&
                (unsigned long) (size) > (unsigned long) (nb + MINSIZE))
              {
@@ -935,7 +967,7 @@ index fe570d56..c4f2aeb9 100644
                /* split and reattach remainder */
                remainder_size = size - nb;
                remainder = chunk_at_offset (victim, nb);
-@@ -3736,6 +4404,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3736,6 +4429,9 @@ _int_malloc (mstate av, size_t bytes)
  
            if (size == nb)
              {
@@ -945,7 +977,7 @@ index fe570d56..c4f2aeb9 100644
                set_inuse_bit_at_offset (victim, size);
                if (av != &main_arena)
  		set_non_main_arena (victim);
-@@ -3850,6 +4521,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3850,6 +4546,9 @@ _int_malloc (mstate av, size_t bytes)
                remainder_size = size - nb;
                unlink_chunk (av, victim);
  
@@ -955,7 +987,7 @@ index fe570d56..c4f2aeb9 100644
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -3952,6 +4626,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3952,6 +4651,9 @@ _int_malloc (mstate av, size_t bytes)
                /* unlink */
                unlink_chunk (av, victim);
  
@@ -965,7 +997,7 @@ index fe570d56..c4f2aeb9 100644
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -4020,6 +4697,10 @@ _int_malloc (mstate av, size_t bytes)
+@@ -4020,6 +4722,10 @@ _int_malloc (mstate av, size_t bytes)
  
        if ((unsigned long) (size) >= (unsigned long) (nb + MINSIZE))
          {
@@ -976,7 +1008,7 @@ index fe570d56..c4f2aeb9 100644
            remainder_size = size - nb;
            remainder = chunk_at_offset (victim, nb);
            av->top = remainder;
-@@ -4128,9 +4809,11 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
+@@ -4128,9 +4834,11 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
    free_perturb (chunk2mem(p), size - CHUNK_HDR_SZ);
  
    /* Consolidate backward.  */
@@ -988,7 +1020,7 @@ index fe570d56..c4f2aeb9 100644
        size += prevsize;
        p = chunk_at_offset(p, -((long) prevsize));
        if (__glibc_unlikely (chunksize(p) != prevsize))
-@@ -4140,6 +4823,8 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
+@@ -4140,6 +4848,8 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
  
    /* Write the chunk header, maybe after merging with the following chunk.  */
    size = _int_free_create_chunk (av, p, size, nextchunk, nextsize);
@@ -997,7 +1029,7 @@ index fe570d56..c4f2aeb9 100644
    _int_free_maybe_trim (av, size);
  }
  
-@@ -4204,6 +4889,9 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
+@@ -4204,6 +4914,9 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
        set_head(p, size | PREV_INUSE);
        set_foot(p, size);
  
@@ -1007,19 +1039,35 @@ index fe570d56..c4f2aeb9 100644
        check_free_chunk(av, p);
      }
    else
-@@ -4248,6 +4936,11 @@ _int_free_maybe_trim (mstate av, INTERNAL_SIZE_T size)
+@@ -4248,6 +4961,14 @@ _int_free_maybe_trim (mstate av, INTERNAL_SIZE_T size)
  	  heap_trim (heap, mp_.top_pad);
  	}
  
 +      /* Also release free memory below the top that has stayed unused
 +	 for a while.  */
 +      if (__glibc_unlikely (trim_enabled ()))
-+	trim_release_idle (av);
++	{
++	  trim_clamp_top (av);
++	  trim_release_idle (av);
++	}
 +
        __set_errno (err);
      }
  }
-@@ -4300,6 +4993,10 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4269,6 +4990,12 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+   mchunkptr        remainder;       /* extra space at end of newp */
+   unsigned long    remainder_size;  /* its size */
+ 
++  /* Record of the part of the next chunk that stays free when the chunk
++     grows into it, for the release of idle free pages.  */
++  bool trim_kept = false;
++  uint64_t trim_freed;
++  bool trim_released;
++
+   /* oldmem size */
+   if (__glibc_unlikely (chunksize_nomask (oldp) <= CHUNK_HDR_SZ
+                         || oldsize >= av->system_mem
+@@ -4300,6 +5027,10 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
            (unsigned long) (newsize = oldsize + nextsize) >=
            (unsigned long) (nb + MINSIZE))
          {
@@ -1030,16 +1078,49 @@ index fe570d56..c4f2aeb9 100644
            set_head_size (oldp, nb | (av != &main_arena ? NON_MAIN_ARENA : 0));
            av->top = chunk_at_offset (oldp, nb);
            set_head (av->top, (newsize - nb) | PREV_INUSE);
-@@ -4314,6 +5011,8 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4314,6 +5045,14 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
                 (unsigned long) (nb))
          {
            newp = oldp;
 +          if (__glibc_unlikely (trim_enabled ()))
-+            trim_note_alloc (av, next, nextsize, nb - oldsize);
++            {
++              trim_note_alloc (av, next, nextsize, nb - oldsize);
++              if (nextsize - (nb - oldsize) >= TRIM_MIN_SIZE)
++                trim_kept = trim_record_get (chunk_at_offset (next,
++                                                              nb - oldsize),
++                                             &trim_freed, &trim_released);
++            }
            unlink_chunk (av, next);
          }
  
-@@ -4812,6 +5511,14 @@ do_set_mxfast (size_t value)
+@@ -4366,6 +5105,13 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+       /* Mark remainder as inuse so free() won't complain */
+       set_inuse_bit_at_offset (remainder, remainder_size);
+       _int_free_merge_chunk (av, remainder, chunksize (remainder));
++
++      /* Free gave the remainder a new record.  If it is still the part of
++         the next chunk that stayed free, it had been free for longer, so
++         give it back its old record.  */
++      if (trim_kept && remainder != av->top
++          && chunksize (remainder) == remainder_size)
++        trim_record_set (remainder, trim_freed, trim_released);
+     }
+ 
+   check_inuse_chunk (av, newp);
+@@ -4505,7 +5251,11 @@ mtrim (mstate av, size_t pad)
+       }
+ 
+ #ifndef MORECORE_CANNOT_TRIM
+-  return result | (av == &main_arena ? systrim (pad, av) : 0);
++  if (av == &main_arena)
++    result |= systrim (pad, av);
++  if (__glibc_unlikely (trim_enabled ()))
++    trim_clamp_top (av);
++  return result;
+ 
+ #else
+   return result;
+@@ -4812,6 +5562,14 @@ do_set_mxfast (size_t value)
    return 1;
  }
  
