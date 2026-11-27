@@ -15,9 +15,12 @@
    A sampler thread reads the resident set size every 10 ms.  The
    program prints one line:
 
-     label,total_s,steady_ops_per_s,steady_rss_mb,max_rss_mb
+     label,total_s,steady_ops_per_s,steady_rss_mb,end_rss_mb,max_rss_mb,
+       minflt
 
-   and one line per cycle on standard error:
+   where end_rss_mb is the mean over the cycles of the resident set size
+   at the end of the steady phase and minflt the number of minor page
+   faults of the whole run, and one line per cycle on standard error:
 
      cycle,label,cycle,peak_s,peak_minflt,steady_ops_per_s,steady_rss_mb,
        end_rss_mb,steady_minflt
@@ -211,6 +214,8 @@ main (int argc, char **argv)
 
   double start = now ();
   double steady_time = 0;
+  double end_rss_sum = 0;
+  long faults_start = minor_faults ();
   unsigned long steady_ops = 0;
 
   for (int c = 0; c < cycles; c++)
@@ -263,6 +268,7 @@ main (int argc, char **argv)
       atomic_store (&in_steady, false);
       long faults = minor_faults () - faults0;
       unsigned long rss_end = read_rss ();
+      end_rss_sum += rss_end;
       unsigned long samples = (atomic_load (&steady_rss_samples)
                                - rss_samples0);
       double rss_mean = (samples
@@ -284,8 +290,10 @@ main (int argc, char **argv)
   double steady_rss = (samples
                        ? (double) atomic_load (&steady_rss_sum) / samples
                        : 0);
-  printf ("%s,%.3f,%.0f,%.1f,%.1f\n", label, total,
+  printf ("%s,%.3f,%.0f,%.1f,%.1f,%.1f,%ld\n", label, total,
           steady_ops / steady_time, steady_rss / (1 << 20),
-          (double) atomic_load (&max_rss) / (1 << 20));
+          end_rss_sum / cycles / (1 << 20),
+          (double) atomic_load (&max_rss) / (1 << 20),
+          minor_faults () - faults_start);
   return 0;
 }

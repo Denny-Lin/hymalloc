@@ -26,9 +26,13 @@
    One CSV line is printed per cycle:
 
      label,phase,cycle,time_s,rss_before_reuse_mb,released_pct,
-     release_ms,realloc_ms
+     release_ms,realloc_ms,resident_pct,free_ms
 
-   release_ms is -1 if the blocks were not released before reuse.  */
+   release_ms is -1 if the blocks were not released before reuse.
+   resident_pct is the mean share of the pages of the freed blocks that
+   stayed resident during the wait, and free_ms the time spent in free
+   and malloc_trim during the cycle, which includes the time to release
+   pages.  */
 
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -117,6 +121,25 @@ resident_pct (void)
   return total ? 100.0 * resident / total : 100.0;
 }
 
+/* Time spent in free and malloc_trim in this cycle, in ms.  */
+static double free_time;
+
+static void
+timed_free (void *p)
+{
+  double t = now_ms ();
+  free (p);
+  free_time += now_ms () - t;
+}
+
+static void
+timed_trim (void)
+{
+  double t = now_ms ();
+  malloc_trim (0);
+  free_time += now_ms () - t;
+}
+
 static void
 sleep_ms (double ms)
 {
@@ -170,26 +193,31 @@ main (int argc, char **argv)
 
       for (int cycle = 0; now_ms () < phase_end; cycle++)
         {
+          free_time = 0;
           for (int i = 0; i < NBLOCKS; i++)
-            free (blocks[i]);
+            timed_free (blocks[i]);
           double freed = now_ms ();
           double release_ms = -1, pct = 100, last_tick = freed;
+          double pct_sum = 0;
+          int samples = 0;
 
           /* Wait, giving free a chance to run, and watch the pages.  */
           for (double t = freed; t - freed < gap; t = now_ms ())
             {
               if (t - last_tick >= TICK_MS)
                 {
-                  free (tick);
+                  timed_free (tick);
                   tick = xmalloc_touch (TICK_SIZE);
                   last_tick = t;
                 }
               if (trim_ms > 0 && t - last_trim >= trim_ms)
                 {
-                  malloc_trim (0);
+                  timed_trim ();
                   last_trim = t;
                 }
               pct = resident_pct ();
+              pct_sum += pct;
+              samples++;
               if (release_ms < 0 && pct <= 10)
                 release_ms = now_ms () - freed;
               double left = gap - (now_ms () - freed);
@@ -202,9 +230,10 @@ main (int argc, char **argv)
             blocks[i] = xmalloc_touch (BLOCK_SIZE);
           double realloc_ms = now_ms () - t0;
 
-          printf ("%s,%s,%d,%.3f,%.1f,%.1f,%.1f,%.2f\n", label, phases[ph],
-                  cycle, (t0 - start) / 1e3, rss, 100 - pct, release_ms,
-                  realloc_ms);
+          printf ("%s,%s,%d,%.3f,%.1f,%.1f,%.1f,%.2f,%.1f,%.3f\n", label,
+                  phases[ph], cycle, (t0 - start) / 1e3, rss, 100 - pct,
+                  release_ms, realloc_ms, samples ? pct_sum / samples : 100,
+                  free_time);
         }
     }
 

@@ -29,10 +29,12 @@ run ()
     -l "$label" "$@"
 }
 
-echo "label,phase,cycle,time_s,rss_before_reuse_mb,released_pct,release_ms,realloc_ms"
+echo "label,phase,cycle,time_s,rss_before_reuse_mb,released_pct,\
+release_ms,realloc_ms,resident_pct,free_ms"
 run "$upstream" "" upstream "$@"
 run "$patched" "" patched-off "$@"
 run "$patched" glibc.malloc.trim_overhead=10 patched-1% "$@"
 run "$patched" glibc.malloc.trim_overhead=50 patched-5% "$@"
 run "$upstream" "" trim-every-10ms -t 10 "$@"
+run "$upstream" "" trim-every-100ms -t 100 "$@"
 run "$upstream" "" trim-every-1000ms -t 1000 "$@"
