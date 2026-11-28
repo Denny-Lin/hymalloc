@@ -319,6 +319,17 @@ static __thread enum hymalloc_thread_state hymalloc_thread_state
    these lock malloc, and fork in a program with several threads can
    hang.  Registering through an interposed __register_atfork would avoid
    that, but would depend on an internal interface of glibc; this is
+   left as it is.
+
+   glibc runs each prepare handler without its lock of the handler list
+   and takes that lock again after it.  If another thread registers a
+   fork handler meanwhile and the list has to grow, that thread calls
+   malloc while it holds the lock, and waits for an arena that these
+   handlers have locked, while fork waits for the lock: the two hang.
+   It takes a fork and a registration that grows the list at the same
+   moment.  Allocators that replace malloc the same way, such as jemalloc
+   and the tcmalloc of gperftools, lock their arenas in a handler of
+   pthread_atfork too; avoiding it would mean replacing fork, so this is
    left as it is.  */
 
 /* Whether the calling thread holds the locks of malloc for fork.  */

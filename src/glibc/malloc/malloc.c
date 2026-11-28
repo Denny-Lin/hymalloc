@@ -2857,7 +2857,10 @@ trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
      them, or trim_clamp_top dropped the range if they were all of it, so
      give them back to the range, so that they are counted when malloc
      uses them again.  Not with perturb, which wrote to them when
-     _int_malloc took them.  */
+     _int_malloc took them.  If that part starts at a page boundary, the
+     header of the new top chunk was written in its first page, which is
+     then counted once as released when it is not; one page per call, on
+     this rare path, so it is left as it is.  */
   uintptr_t tail = MAX (ALIGN_UP ((uintptr_t) p + nb, ps),
 			av->trim_held_from);
   if (av->trim_held_top && perturb_byte == 0
@@ -3006,6 +3009,12 @@ trim_release_idle (mstate av)
       trim_flush_reused (av, now);
       trim_update_delay (av, now);
     }
+  /* The cap comes after the probe and the faults of the window are paid.
+     After a long idle time, a probe made on waking is then paid from
+     time that the cap would have dropped, and the faults of the window
+     that ends cannot be told apart into those before and after the idle
+     time.  This shifts a few milliseconds of credit at most, so it is
+     left as it is.  */
   av->trim_credit = MIN (av->trim_credit,
 			 ((int64_t) TRIM_CREDIT_WINDOWS * TRIM_WINDOW * 1000
 			  * mp_.trim_overhead));
