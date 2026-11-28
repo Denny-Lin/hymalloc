@@ -1,6 +1,6 @@
-From 5771e9faf303cbcadc26c05b90e402ae23ba8800 Mon Sep 17 00:00:00 2001
+From 4d49c8ffe4a4db5688c3805d52002f58f78bda1d Mon Sep 17 00:00:00 2001
 From: Hungyu Lin <dennylin0707@gmail.com>
-Date: Thu, 26 Nov 2026 14:25:10 -0800
+Date: Sat, 28 Nov 2026 06:02:19 -0800
 Subject: [PATCH 3/3] malloc: Release idle free pages automatically
 
 Free memory below the top of a heap is only returned to the system by
@@ -12,57 +12,66 @@ in a way that depends on the program.
 Add the tunable glibc.malloc.trim_overhead.  When it is set, free
 chunks of 64 KiB or more record when they became free, and free
 returns the whole pages of chunks that have stayed unused for longer
-than a delay to the system, the same way malloc_trim does.
+than a delay to the system, the same way malloc_trim does.  A chunk
+that free merges with free neighbours keeps the record of its largest
+part, so that memory freed next to an idle chunk does not make it look
+new, unless that part had been released.
 
 Each arena chooses its own delay.  When memory from a recorded chunk
-is allocated again, the arena counts the pages by how long they had
-been free, in a histogram with power-of-two buckets from 1 ms to about
-4 s.  Released pages that become part of the top chunk, or that
-realloc takes when it grows a chunk in place, are counted when they
-are used.  Once a second the arena picks the shortest delay for which
-the time spent releasing pages plus the page faults on the reused
-pages would have stayed within the budget given by the tunable, in
-tenths of a percent of the elapsed time.  Older seconds count half as
-much as newer ones.  If the measured cost of the last second was over
-its budget, the delay doubles.  The budget does not cover the time
-to keep the records, which free and malloc spend whenever they create
-or split a free chunk of 64 KiB or more, nor costs to other threads,
-such as TLB flushes on other CPUs.
+is allocated again, the arena counts the pages that start inside the
+allocation by how long they had been free, in a histogram with
+power-of-two buckets from 1 ms to about 4 s.  Released pages that
+become part of the top chunk, or that realloc takes when it grows a
+chunk in place, are counted when they are used.  Once a second the
+arena picks the shortest delay for which the time spent releasing
+pages plus the page faults on the reused pages would have stayed
+within the budget given by the tunable, in tenths of a percent of the
+elapsed time.  Older seconds count half as much as newer ones.  If the
+measured cost of the last second was over its budget, the delay
+doubles.  The budget does not cover the time to keep the records, nor
+costs to other threads, such as TLB flushes on other CPUs.
 
 The cost of a page fault depends on the system and on what the program
 does.  On the system used for testing, faults that came one after
 another took about 0.5 us each, and faults after the program had been
 idle up to 40 us.  So the cost is measured where it happens: when the
-program allocates memory that was released, malloc touches up to
-eight whole pages of the allocation and times them, at most once a
-second.  Until then, it is estimated by releasing and touching up to
-eight pages of a free chunk, once a second.
+program allocates memory that was released, malloc writes the first
+byte of up to eight pages of the allocation and times them, at most
+once a second.  Until then, it is estimated by releasing and touching
+up to eight pages of a free chunk, once a second.
 
 Each release attempt may only spend the budget for the time since the
 previous one, including the time to look for idle chunks, which also
 bounds how long it holds the arena lock, except that the pages of one
 chunk are released with one call to madvise; the time counts against
 the budget.  When an attempt runs out of its allowance in the middle
-of a bin, the next one looks at that bin from its other end.  Attempts
-are spaced so that looking for idle chunks takes at most a quarter of
-the budget.  A pause of the program counts for at most two seconds.
-If madvise fails, for instance on a locked page, the chunk is tried
-again later.  If the clock cannot be read, nothing is recorded or
-released, and errno is left unchanged.
+of a bin, the next one looks at that bin from its other end, and the
+one after that at the next bin.  Attempts are spaced so that looking
+for idle chunks takes at most a quarter of the budget.  A pause of the
+program counts for at most two seconds.  If madvise fails, for
+instance on a locked page, the chunk is tried again later.  If the
+clock cannot be read, nothing is recorded or released, and errno is
+left unchanged.
 
 How long memory stays free only needs to be known to the millisecond,
-so it is read from CLOCK_MONOTONIC_COARSE where the system has it,
-once per call of free, and at most one attempt is made per
-millisecond.  CLOCK_MONOTONIC is used to time releases and page
-faults, and for everything when the coarse clock is missing.
+so it is read from CLOCK_MONOTONIC_COARSE where the system has it.  The
+clock is read when a record is written, not when free keeps the record
+of a neighbour, and while large chunks are freed many times per
+millisecond, up to 256 frees in a row make no release attempt and read
+no clock.  The reuse of pages that had not been released is counted
+when the time they became free changes, so that malloc taking piece
+after piece of the same free chunk reads the clock once.
+CLOCK_MONOTONIC is used to time releases and page faults, and for
+everything when the coarse clock is missing.
 
-The default value 0 keeps the current behavior.  The feature is off
-with glibc.malloc.hugetlb=2, since such memory cannot be released one
-page at a time, and has no effect on Hurd, where madvise does nothing.
-Like malloc_trim, pages are released at the base page size, which
-splits transparent huge pages that are only partly free.  A chunk in
-the middle of a bin whose ends both hold more released chunks than
-the largest allowance can look at is only found once the bin changes.
+The default value 0 keeps the current behavior.  The hooks on the paths
+of malloc and free check the size of the chunk before the tunable and
+call functions that are not inlined, so that they cost a compare and a
+branch where the chunk is small.  The feature is off with
+glibc.malloc.hugetlb=2, since such memory cannot be released one page
+at a time, and has no effect on Hurd, where madvise does nothing.  Like
+malloc_trim, pages are released at the base page size, which splits
+transparent huge pages that are only partly free.
 
 A new probe, memory_trim_delay, reports changes of the delay.
 
@@ -78,15 +87,16 @@ it, since no Hurd toolchain was available.
 
 Signed-off-by: Hungyu Lin <dennylin0707@gmail.com>
 ---
- elf/dl-tunables.list                    |   5 +
- malloc/Makefile                         |  33 +-
- malloc/arena.c                          |  12 +
- malloc/malloc.c                         | 960 +++++++++++++++++++++++-
- malloc/tst-malloc-trim-overhead-mlock.c | 111 +++
- malloc/tst-malloc-trim-overhead.c       | 109 +++
- manual/probes.texi                      |  15 +
- manual/tunables.texi                    |  19 +
- 8 files changed, 1257 insertions(+), 7 deletions(-)
+ elf/dl-tunables.list                    |    5 +
+ malloc/Makefile                         |   33 +-
+ malloc/arena.c                          |   12 +
+ malloc/malloc.c                         | 1263 ++++++++++++++++++++++-
+ malloc/tst-malloc-trim-overhead-mlock.c |  111 ++
+ malloc/tst-malloc-trim-overhead.c       |  109 ++
+ manual/probes.texi                      |   15 +
+ manual/tunables.texi                    |   19 +
+ sysdeps/mach/hurd/malloc-machine.h      |    6 +-
+ 9 files changed, 1564 insertions(+), 9 deletions(-)
  create mode 100644 malloc/tst-malloc-trim-overhead-mlock.c
  create mode 100644 malloc/tst-malloc-trim-overhead.c
 
@@ -242,7 +252,7 @@ index 1ed419a3..76008a8b 100644
      }
  
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index fe570d56..6061cf52 100644
+index fe570d56..09390fb8 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -246,6 +246,9 @@
@@ -255,15 +265,17 @@ index fe570d56..6061cf52 100644
  verify (sizeof (unsigned long) == sizeof (size_t));
  verify (sizeof (void *) == sizeof (size_t));
  verify (sizeof (void *) == 4 || sizeof (void *) == 8);
-@@ -937,6 +940,7 @@ static INTERNAL_SIZE_T _int_free_create_chunk (mstate,
+@@ -937,6 +940,9 @@ static INTERNAL_SIZE_T _int_free_create_chunk (mstate,
  					       mchunkptr, INTERNAL_SIZE_T,
  					       mchunkptr, INTERNAL_SIZE_T);
  static void _int_free_maybe_trim (mstate, INTERNAL_SIZE_T);
++static void trim_note_freed (mstate, mchunkptr, INTERNAL_SIZE_T,
++			     INTERNAL_SIZE_T, INTERNAL_SIZE_T);
 +static int release_free_pages (mchunkptr, INTERNAL_SIZE_T, size_t, size_t);
  static void*  _int_realloc(mstate, mchunkptr, INTERNAL_SIZE_T,
  			   INTERNAL_SIZE_T);
  static void*  _int_memalign(mstate, size_t, size_t);
-@@ -1533,6 +1537,61 @@ unlink_chunk (mstate av, mchunkptr p)
+@@ -1533,6 +1539,75 @@ unlink_chunk (mstate av, mchunkptr p)
  
  #define ATTEMPT_TRIMMING_THRESHOLD  (65536UL)
  
@@ -302,6 +314,17 @@ index fe570d56..6061cf52 100644
 +   longer than its allowance by the time to release the largest idle
 +   chunk, as malloc_trim and the trimming of the top chunk can.  That
 +   time counts against the budget, so the arena backs off afterwards.
++   Splitting the release of a chunk would need its progress in the
++   record and is not done.
++
++   The budget is not divided between arenas.  The number of arenas
++   never goes down, so a program that once had many threads would keep
++   almost no budget in the arena that it still uses.
++
++   Pages are only released when free or realloc frees a chunk of
++   TRIM_MIN_SIZE bytes or more, since malloc has no timer.  A program
++   that stops freeing such chunks keeps its idle memory until it does
++   again or calls malloc_trim.
 + */
 +
 +#define TRIM_MIN_SIZE     ATTEMPT_TRIMMING_THRESHOLD
@@ -321,11 +344,14 @@ index fe570d56..6061cf52 100644
 +/* Number of chunks to look at between two readings of the clock while
 +   looking for idle chunks.  */
 +#define TRIM_CLOCK_CHUNKS 16
++/* Largest number of large frees that do not call trim_release_idle
++   after one that read the clock, see trim_release_idle.  */
++#define TRIM_SKIP_MAX     256
 +
  /*
     NONCONTIGUOUS_BIT indicates that MORECORE does not return contiguous
     regions.  Otherwise, contiguity is exploited in merging together,
-@@ -1589,6 +1648,67 @@ struct malloc_state
+@@ -1589,6 +1664,78 @@ struct malloc_state
    /* Memory allocated from the system in this arena.  */
    INTERNAL_SIZE_T system_mem;
    INTERNAL_SIZE_T max_system_mem;
@@ -390,10 +416,21 @@ index fe570d56..6061cf52 100644
 +     windows, in milliseconds.  */
 +  uint64_t trim_past_release_time;
 +  uint64_t trim_past_window_time;
++  /* Number of large frees that may still skip trim_release_idle, the
++     number to skip after the next reading of the clock, and the time it
++     last read, in milliseconds.  */
++  int trim_skip;
++  int trim_skip_next;
++  uint64_t trim_clock_time;
++  /* Pages used again that had not been released and that became free at
++     time trim_pending_freed, in milliseconds, not yet counted in
++     trim_reused, see trim_count_alloc.  */
++  uint32_t trim_pending_pages;
++  uint64_t trim_pending_freed;
  };
  
  struct malloc_par
-@@ -1599,6 +1719,9 @@ struct malloc_par
+@@ -1599,6 +1746,9 @@ struct malloc_par
    INTERNAL_SIZE_T mmap_threshold;
    INTERNAL_SIZE_T arena_test;
    INTERNAL_SIZE_T arena_max;
@@ -403,7 +440,7 @@ index fe570d56..6061cf52 100644
  
    /* Transparent Large Page support.  */
    enum thp_mode_t thp_mode;
-@@ -1753,6 +1876,717 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
+@@ -1753,6 +1903,950 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
  #endif
  }
  
@@ -413,7 +450,14 @@ index fe570d56..6061cf52 100644
 +   their bin links.  TIME is when the chunk became free, in
 +   milliseconds, shifted left by one; its low bit is set once the pages
 +   of the chunk have been released.  CHECK is TIME xor the address of
-+   the chunk, so that stale data is not taken for a record.  */
++   the chunk, so that stale data is not taken for a record.
++
++   Stale data can still match, with a chance of 2^-64, and some paths
++   below leave a record that is out of date on purpose.  A wrong record
++   only makes the counts wrong, or releases pages late or twice: records
++   are only written to free memory, and pages are only written to while
++   they are free or are being allocated and not yet returned to the
++   program, whose contents malloc does not promise.  */
 +struct trim_record
 +{
 +  uint64_t time;
@@ -511,6 +555,23 @@ index fe570d56..6061cf52 100644
 +  r->check = ~(r->time ^ (uintptr_t) p);
 +}
 +
++/* Give free chunk TO the record of free chunk FROM, or no record if FROM
++   has none, without checking which: CHECK is moved to the new address
++   either way.  If CLEAR, the copy says that the pages have not been
++   released.  The two records must not overlap.  */
++static void
++trim_record_copy (mchunkptr to, mchunkptr from, bool clear)
++{
++  struct trim_record *f = trim_record_at (from);
++  struct trim_record *r = trim_record_at (to);
++  uint64_t time = f->time;
++  uint64_t check = f->check;
++  uint64_t bit = clear ? time & 1 : 0;
++
++  r->time = time ^ bit;
++  r->check = check ^ (uintptr_t) from ^ (uintptr_t) to ^ bit;
++}
++
 +/* Write a new record into free chunk P, which became free just now.
 +   Return the time in *NOW, or false if it cannot be read, in which case
 +   P is not taken to have a record.  */
@@ -526,35 +587,130 @@ index fe570d56..6061cf52 100644
 +  return true;
 +}
 +
-+/* Chunk P of SIZE bytes in arena AV has just become free.  */
-+static void
-+trim_note_free (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
++/* Chunk P of SIZE bytes in arena AV has just become free.  It was
++   merged with the free chunk of BACK bytes before it and with the free
++   chunk NEXT of FWD bytes after it, where BACK and FWD are 0 if not.
++
++   If the larger of these chunks has a record and is at least as large
++   as the memory just freed, P keeps its record instead of reading the
++   clock for a new one.  Taking the record of the largest part keeps a
++   small chunk that has been free for long from making a large chunk
++   that was freed just now look idle.  So a free chunk does not look new each time memory
++   next to it is freed, which would keep it from being released while
++   the program allocates and frees at its edge, and freeing next to a
++   free chunk, as when a program frees many blocks in a row, costs no
++   more than a few loads.  The memory just freed then counts as free
++   for as long as that chunk, so it can be released before it has stayed
++   unused for the delay; if it is used again, its faults are counted and
++   the delay grows.  The pages of the chunk count as not released, since
++   only some of them are; the released ones are released again later,
++   which costs little, as madvise has no pages to free there.
++
++   trim_note_free is inlined and only checks whether P keeps its record
++   as it is, the common case; trim_record_free does the rest.  */
++static void __attribute_noinline__
++trim_record_free (mstate av, mchunkptr p, INTERNAL_SIZE_T own,
++		  INTERNAL_SIZE_T back, mchunkptr next, INTERNAL_SIZE_T fwd)
 +{
++  uint64_t freed;
++  bool released;
 +  uint64_t now;
 +
-+  if (size >= TRIM_MIN_SIZE && trim_record_new (p, &now))
++  /* A free chunk whose pages were released and that memory is freed
++     next to again is in use: the program allocates from it and frees
++     into it.  Keeping its old time would make it look idle for longer
++     and longer, so that it would be released again and again, whatever
++     the delay, and every allocation from it would fault.  So it gets the
++     current time instead.  This happens once after each release, so
++     reading the clock costs little.  */
++  if (back >= TRIM_MIN_SIZE && back >= own && back >= fwd)
++    {
++      if (trim_record_get (p, &freed, &released))
++	{
++	  if (released && trim_now (&now))
++	    freed = now;
++	  trim_record_set (p, freed, false);
++	}
++      return;
++    }
++  if (fwd >= TRIM_MIN_SIZE && fwd >= own)
++    {
++      if (trim_record_get (next, &freed, &released) && released
++	  && trim_now (&now))
++	trim_record_set (p, now, false);
++      else
++	trim_record_copy (p, next, true);
++      return;
++    }
++  if (trim_record_new (p, &now))
 +    av->trim_free_time = now;
++}
++
++static __always_inline void
++trim_note_free (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
++		INTERNAL_SIZE_T back, mchunkptr next, INTERNAL_SIZE_T fwd)
++{
++  INTERNAL_SIZE_T own = size - back - fwd;
++
++  /* P keeps what it has, a record, or none if the clock could not be
++     read when it got one; only a record that says released changes.  */
++  if (back >= TRIM_MIN_SIZE && back >= own && back >= fwd
++      && (trim_record_at (p)->time & 1) == 0)
++    return;
++  trim_record_free (av, p, own, back, next, fwd);
++}
++
++/* Return whether free chunk P of arena AV, which contains the free chunk
++   of MERGED_BACK bytes before the BEFORE - MERGED_BACK bytes just freed
++   and the SIZE - BEFORE bytes of the free chunk after them, keeps its
++   record as it is, see trim_note_free.  This is the common
++   case when a program frees many blocks in a row next to a free chunk,
++   and is checked inline in _int_free_merge_chunk so that it costs no
++   call.  */
++static __always_inline bool
++trim_keeps_record (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
++		   INTERNAL_SIZE_T merged_back, INTERNAL_SIZE_T before)
++{
++  return (p != av->top && merged_back >= TRIM_MIN_SIZE
++	  && merged_back >= before - merged_back
++	  && merged_back >= size - before
++	  && (trim_record_at (p)->time & 1) == 0);
 +}
 +
 +/* Measure the time to fault in a released page in arena AV, at time NOW
 +   in milliseconds, on the released pages from FROM to TO of a chunk
-+   VICTIM that is being allocated.  Up to TRIM_FAULT_PAGES whole pages
-+   are touched, as the program will touch them, and never the first
-+   TRIM_KEEP bytes of VICTIM, whose header can share memory with the
-+   previous chunk.  Released pages read as zeros, so writing a zero byte
-+   to each does not change what the program sees.  This happens at most
-+   once per window, and each measurement counts for a quarter of the
-+   estimate.  */
++   VICTIM that is being allocated.  The first byte of up to
++   TRIM_FAULT_PAGES pages that start before TO is written, as the
++   program will touch them, so allocations smaller than a page, which
++   malloc takes one after another from a free chunk, are measured too,
++   while the program and the kernel run as they do.  Released pages read
++   as zeros, so writing a zero byte to each does not change what the
++   program sees, and the allocation is not returned to the program yet
++   anyway.
++
++   Nothing is written in the chunk header of VICTIM, whose first word
++   belongs to the previous chunk.  The bin links and the record after
++   the header can be written: every caller of trim_note_alloc has taken
++   VICTIM off its bin before, or does not read its links again, and
++   trim_note_alloc reads the record before this.  Starting after the
++   first TRIM_KEEP bytes instead would never measure allocations of
++   TRIM_KEEP bytes or less, and an arena that only makes such
++   allocations would keep the estimate of trim_measure_fault, which is
++   often too low under load.  The page that the original chunk started
++   in was not released; if it is measured, the measurement is low once.
++   This happens at most once per window, and each measurement counts
++   for a quarter of the estimate.  */
 +static void
 +trim_sample_fault (mstate av, mchunkptr victim, uintptr_t from,
 +		   uintptr_t to, uint64_t now)
 +{
 +  const size_t ps = GLRO (dl_pagesize);
-+  uintptr_t page = ALIGN_UP (MAX (from, (uintptr_t) victim + TRIM_KEEP), ps);
++  uintptr_t page = ALIGN_UP (MAX (from, (uintptr_t) victim + CHUNK_HDR_SZ),
++			     ps);
 +
-+  if (to < page + ps)
++  if (page >= to)
 +    return;
-+  size_t n = MIN ((to - page) / ps, TRIM_FAULT_PAGES);
++  size_t n = MIN ((to - page + ps - 1) / ps, TRIM_FAULT_PAGES);
 +
 +  uint64_t start, end_time;
 +  if (!trim_clock (&start))
@@ -573,70 +729,133 @@ index fe570d56..6061cf52 100644
 +  av->trim_last_sample = now;
 +}
 +
-+/* NB bytes at the start of free chunk VICTIM of SIZE bytes in arena AV
-+   are being allocated.  Count the pages that are used again, and copy
-+   the record of VICTIM to the rest of the chunk, which stays free.  If
-+   VICTIM has no record, the rest of the chunk gets a new one, so that
-+   old data there is not taken for a record.  This must be called
-+   before the rest of the chunk is set up.  */
++/* Count PAGES pages of arena AV that are used again after they had been
++   free for AGE milliseconds.  */
 +static void
-+trim_note_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
-+		 INTERNAL_SIZE_T nb)
++trim_count_reused (mstate av, uint32_t pages, uint64_t age)
 +{
-+  uint64_t freed;
-+  bool released;
++  int i = 0;
 +
-+  if (size < TRIM_MIN_SIZE)
-+    return;
++  while (i < TRIM_BUCKETS - 1 && age >= (2U << i))
++    i++;
++  av->trim_reused[i] += pages;
++}
 +
-+  bool recorded = trim_record_get (victim, &freed, &released);
-+  if (size - nb >= TRIM_MIN_SIZE)
-+    {
-+      mchunkptr rest = chunk_at_offset (victim, nb);
-+      uint64_t now;
-+      if (recorded)
-+	trim_record_set (rest, freed, released);
-+      else
-+	trim_record_new (rest, &now);
-+    }
-+  if (!recorded)
-+    return;
++/* Count the pages that trim_count_alloc has kept for later in arena AV,
++   as used again at time NOW, in milliseconds.  */
++static void
++trim_flush_reused (mstate av, uint64_t now)
++{
++  if (av->trim_pending_pages != 0 && now >= av->trim_pending_freed)
++    trim_count_reused (av, av->trim_pending_pages,
++		       now - av->trim_pending_freed);
++  av->trim_pending_pages = 0;
++}
++
++/* The part of trim_note_alloc that counts the pages from FIRST to END
++   that the allocation of NB bytes from free chunk VICTIM of SIZE bytes
++   in arena AV starts to use, which became free at time FREED and had
++   been released if RELEASED.  While _int_memalign allocates, the
++   record is held instead.  */
++static void
++trim_count_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
++		  INTERNAL_SIZE_T nb, uint64_t freed, bool released,
++		  uintptr_t first, uintptr_t end)
++{
++  const size_t ps = GLRO (dl_pagesize);
++
 +  if (av->trim_no_count)
 +    {
-+      const size_t ps = GLRO (dl_pagesize);
 +      av->trim_held_freed = freed;
 +      av->trim_held_released = released;
-+      av->trim_held_from = ALIGN_UP ((uintptr_t) victim + TRIM_KEEP, ps);
++      av->trim_held_from = first;
 +      av->trim_held_to = ALIGN_DOWN ((uintptr_t) victim + size, ps);
 +      return;
 +    }
-+
-+  /* Count the pages that the allocation starts to use, among those that
-+     can have been released: the whole pages after the first TRIM_KEEP
-+     bytes.  */
-+  const size_t ps = GLRO (dl_pagesize);
-+  uintptr_t first = ALIGN_UP ((uintptr_t) victim + TRIM_KEEP, ps);
-+  uintptr_t end = MIN (ALIGN_UP ((uintptr_t) victim + nb, ps),
-+		       ALIGN_DOWN ((uintptr_t) victim + size, ps));
 +  if (end <= first)
 +    return;
 +  uint32_t pages = (end - first) / ps;
-+
 +  uint64_t now;
++
++  /* Pages that had not been released are counted later, when a page
++     that became free at another time is used again or the window ends,
++     with the time read then.  So malloc taking piece after piece of the
++     same free chunk reads the clock once, not for each piece.  The time
++     these pages had been free then counts as longer than it was, which
++     can only make the delay longer.  Each released page costs a page
++     fault, so for those the clock is read right away.  */
++  if (!released)
++    {
++      if (av->trim_pending_pages != 0 && freed != av->trim_pending_freed)
++	{
++	  if (trim_now (&now))
++	    trim_flush_reused (av, now);
++	  av->trim_pending_pages = 0;
++	}
++      av->trim_pending_freed = freed;
++      av->trim_pending_pages += pages;
++      return;
++    }
++
 +  if (!trim_now (&now) || now < freed)
 +    return;
++  trim_count_reused (av, pages, now - freed);
++  av->trim_refaulted += pages;
++  if (av->trim_last_sample == 0
++      || now - av->trim_last_sample >= TRIM_WINDOW)
++    trim_sample_fault (av, victim, (uintptr_t) victim,
++		       MIN ((uintptr_t) victim + nb,
++			    ALIGN_DOWN ((uintptr_t) victim + size, ps)),
++		       now);
++}
 +
-+  int i = 0;
-+  while (i < TRIM_BUCKETS - 1 && now - freed >= (2U << i))
-+    i++;
-+  av->trim_reused[i] += pages;
-+  if (released)
++/* NB bytes at the start of free chunk VICTIM of SIZE bytes in arena AV
++   are being allocated.  Count the pages that are used again, and copy
++   the record of VICTIM to the rest of the chunk, which stays free.  If
++   VICTIM has no record, neither has the rest, so that old data there is
++   not taken for a record.  This must be called before the rest of the
++   chunk is set up.  The record is only checked when there are pages to
++   count, since malloc often takes small pieces of the same free chunk
++   one after another.  */
++static __always_inline void
++trim_note_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
++		 INTERNAL_SIZE_T nb)
++{
++  if (size < TRIM_MIN_SIZE)
++    return;
++
++  /* The pages that the allocation starts to use: those that start inside
++     it.  The page that VICTIM starts in is used by the chunk before it
++     already, which is what malloc took before VICTIM when it takes piece
++     after piece of a free chunk.  Starting after the first TRIM_KEEP
++     bytes instead, which are never released, would miss every page when
++     the pieces are smaller than TRIM_KEEP, since each page then starts
++     inside the first TRIM_KEEP bytes of some piece.  Of the chunk that
++     was released, this counts at most its first page too many.  */
++  const size_t ps = GLRO (dl_pagesize);
++  uintptr_t first = ALIGN_UP ((uintptr_t) victim, ps);
++  uintptr_t end = MIN (ALIGN_UP ((uintptr_t) victim + nb, ps),
++		       ALIGN_DOWN ((uintptr_t) victim + size, ps));
++  /* Read the record before trim_count_alloc, which can write to the
++     first page of VICTIM, see trim_sample_fault.  KEY is CHECK xor the
++     address, so that the record moves to the rest of the chunk as it is,
++     whether it is valid or not.  */
++  struct trim_record *v = trim_record_at (victim);
++  uint64_t time = v->time;
++  uint64_t key = v->check ^ (uintptr_t) victim;
++
++  if ((end > first || __glibc_unlikely (av->trim_no_count)) && key == time)
++    trim_count_alloc (av, victim, size, nb, time >> 1, time & 1, first,
++		      end);
++
++  /* Give the rest of the chunk the record after counting, since writing
++     it can fault in the page that trim_count_alloc measures.  */
++  if (size - nb >= TRIM_MIN_SIZE)
 +    {
-+      av->trim_refaulted += pages;
-+      if (av->trim_last_sample == 0
-+	  || now - av->trim_last_sample >= TRIM_WINDOW)
-+	trim_sample_fault (av, victim, (uintptr_t) victim,
-+			   (uintptr_t) victim + nb, now);
++      mchunkptr rest = chunk_at_offset (victim, nb);
++      struct trim_record *r = trim_record_at (rest);
++      r->time = time;
++      r->check = key ^ (uintptr_t) rest;
 +    }
 +}
 +
@@ -723,6 +942,9 @@ index fe570d56..6061cf52 100644
 +{
 +  uintptr_t top = (uintptr_t) av->top;
 +
++  if (av->trim_top_end == 0)
++    return;
++
 +  av->trim_top_start = MAX (av->trim_top_start, top);
 +  av->trim_top_end = MIN (av->trim_top_end, top + chunksize (av->top));
 +  if (av->trim_top_start >= av->trim_top_end)
@@ -736,7 +958,14 @@ index fe570d56..6061cf52 100644
 +   some of those pages, it gets their record.  If free has made OLD_TOP
 +   the top chunk again, which happens when heap_trim removes the new heap
 +   right away, the range is kept for it instead, unless free wrote to it
-+   for perturb or to measure the fault cost.  */
++   for perturb or to measure the fault cost.
++
++   If free merged OLD_TOP with the free chunk before it, OLD_TOP is no
++   longer the start of a chunk, and the record written here lies inside
++   the merged chunk, whose own record says it is not released.  That
++   memory is free, so the record does no harm, and the released pages
++   are released again later; checking for this case is not worth it on
++   this rare path.  */
 +static void
 +trim_note_old_top (mstate av, mchunkptr old_top, uintptr_t start,
 +		   uintptr_t end, uint64_t freed)
@@ -823,8 +1052,8 @@ index fe570d56..6061cf52 100644
 +   to fault in a released page from up to TRIM_FAULT_PAGES whole pages
 +   of a free chunk in arena AV that has not been released.  The pages
 +   are released and touched once.  Nothing is measured if none of the
-+   first TRIM_PROBE_CHUNKS chunks looked at is suitable, or if the pages
-+   cannot be released.
++   first TRIM_PROBE_CHUNKS chunks looked at is suitable; a chunk whose
++   pages cannot be released counts as looked at.
 +
 +   Such a measurement can take much longer than the faults of the
 +   program, for instance when it comes right after the program has been
@@ -861,8 +1090,10 @@ index fe570d56..6061cf52 100644
 +
 +	  size_t n = MIN ((end - page) / ps, TRIM_FAULT_PAGES);
 +	  uint64_t start, end_time;
++	  /* A chunk whose pages cannot be released, for instance because
++	     one is locked, is skipped, so that the next one is tried.  */
 +	  if (__madvise ((void *) page, n * ps, MADV_DONTNEED) != 0)
-+	    return;
++	    continue;
 +	  av->trim_probed = p;
 +	  if (!trim_clock (&start))
 +	    return;
@@ -951,7 +1182,10 @@ index fe570d56..6061cf52 100644
 +
 +/* _int_memalign returns the first NB bytes of chunk P of arena AV, out of
 +   memory whose record it held.  Count the pages of P among those that
-+   can have been released, as trim_note_alloc does.  */
++   can have been released, as trim_note_alloc does.  The parts before
++   and after P that _int_memalign frees get new records from free, as if
++   they had just become free and had not been released; they are only
++   released later than they could be, or released again.  */
 +static void
 +trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
 +{
@@ -990,17 +1224,38 @@ index fe570d56..6061cf52 100644
 +
 +/* Release the pages of the free chunks in arena AV that have stayed
 +   unused for longer than the trim delay.  */
-+static void
++static void __attribute_noinline__
 +trim_release_idle (mstate av)
 +{
++  /* trim_skip goes below 0 while every free calls this function; keep it
++     from wrapping around.  */
++  if (av->trim_skip < 0)
++    av->trim_skip = 0;
 +  /* Use the time that trim_note_free has just read, unless it is older
 +     than what this function has seen, as when it comes from another
-+     path than free.  */
++     path than free.  Otherwise read the clock.  If it reads the same
++     millisecond as the last time, large chunks are being freed many
++     times per millisecond, and the frees that follow without a time from
++     trim_note_free skip this function, twice as many each time this
++     happens again, up to TRIM_SKIP_MAX, see _int_free_maybe_trim.  Once
++     a millisecond has passed between two readings, every free calls it
++     again.  Reading the clock costs more than a free in a tight loop, so
++     this keeps the cost of such loops low.  After a burst of frees, an
++     attempt can then wait for up to TRIM_SKIP_MAX more frees; only the
++     release is late, not the records.  */
 +  uint64_t now = av->trim_free_time;
 +  av->trim_free_time = 0;
-+  if ((now == 0 || now < MAX (av->trim_last_release, av->trim_window_start))
-+      && !trim_now (&now))
-+    return;
++  if (now == 0 || now < MAX (av->trim_last_release, av->trim_window_start))
++    {
++      if (!trim_now (&now))
++	return;
++      if (now == av->trim_clock_time)
++	av->trim_skip_next = MIN (2 * av->trim_skip_next + 1, TRIM_SKIP_MAX);
++      else
++	av->trim_skip_next = 0;
++      av->trim_skip = av->trim_skip_next;
++      av->trim_clock_time = now;
++    }
 +
 +  bool first_use = av->trim_delay == 0;
 +  if (first_use)
@@ -1020,7 +1275,10 @@ index fe570d56..6061cf52 100644
 +    trim_measure_fault (av);
 +
 +  if (window_done)
-+    trim_update_delay (av, now);
++    {
++      trim_flush_reused (av, now);
++      trim_update_delay (av, now);
++    }
 +
 +  /* Look for idle chunks at most twice per delay, not before
 +     trim_search_wait has passed, and at most once per millisecond, which
@@ -1033,8 +1291,12 @@ index fe570d56..6061cf52 100644
 +  /* This attempt may spend the budget for the time since the last
 +     one, in nanoseconds.  The time to look for idle chunks counts as
 +     well as the time in madvise, and the arena lock is held for about
-+     that long.  */
-+  uint64_t allowance = (MIN (elapsed, TRIM_PAUSE_MAX) * 1000
++     that long.  After a long time without an attempt, this can be the
++     budget for up to TRIM_PAUSE_MAX milliseconds, 100 ms with a budget
++     of 5%.  Spending it in smaller pieces would need more attempts, each
++     with its own clock reading and search; the average stays within the
++     budget either way.  */
++  uint64_t allowance =(MIN (elapsed, TRIM_PAUSE_MAX) * 1000
 +			* mp_.trim_overhead);
 +  uint64_t start;
 +  uint64_t spent = 0;
@@ -1051,11 +1313,13 @@ index fe570d56..6061cf52 100644
 +  /* Look at the bins that can hold chunks of TRIM_MIN_SIZE bytes or
 +     more, going on from where the last attempt stopped.  If the
 +     allowance runs out before the end of a bin, the next attempt looks
-+     at the same bin again, from its other end.  Because of
-+     trim_search_wait, its allowance is then four times the time spent
-+     looking, or the allowance for TRIM_PAUSE_MAX if that is less.  A
-+     chunk in the middle of a bin whose ends both hold more released
-+     chunks than that can look at is only found once the bin changes.  */
++     at the same bin again, from its other end, and the one after that
++     at the next bin.  Because of trim_search_wait, an allowance is at
++     least four times the time spent looking, or the allowance for
++     TRIM_PAUSE_MAX if that is less.  A chunk in the middle of a bin
++     whose ends both hold more chunks than that can look at is only found
++     once the bin changes; looking through the whole bin each time would
++     take longer than the budget allows.  */
 +  const int first = largebin_index (TRIM_MIN_SIZE);
 +  for (int n = NBINS - first + 1; n > 0 && spent < allowance; n--)
 +    {
@@ -1087,7 +1351,9 @@ index fe570d56..6061cf52 100644
 +	  if (spent >= allowance)
 +	    break;
 +
-+	  /* If madvise failed, the chunk is tried again later.  */
++	  /* If madvise failed, the chunk is tried again later.  The whole
++	     chunk is released at once, even if that takes longer than
++	     what is left of the allowance, see TRIM_MIN_SIZE.  */
 +	  uint64_t release_start = spent;
 +	  if (release_free_pages (p, size, TRIM_KEEP, ps) > 0)
 +	    trim_record_set (p, freed, true);
@@ -1098,10 +1364,14 @@ index fe570d56..6061cf52 100644
 +      trim_update_spent (start, allowance, &spent);
 +
 +      /* If the allowance ran out before the end of the bin, start with
-+	 the same bin next time, from its other end.  */
++	 the same bin next time, from its other end, and after both ends
++	 with the next bin, so that one long bin does not keep the others
++	 from being looked at.  */
 +      if (p != bin)
 +	{
 +	  av->trim_from_front = !front;
++	  if (front)
++	    av->trim_next_bin = trim_next_bin (av->trim_next_bin, first);
 +	  break;
 +	}
 +
@@ -1121,7 +1391,7 @@ index fe570d56..6061cf52 100644
  /* ------------------- Support for multiple arenas -------------------- */
  #include "arena.c"
  
-@@ -2244,7 +3078,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+@@ -2244,7 +3338,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
  			CHUNK_HDR_SZ | PREV_INUSE);
                set_foot (chunk_at_offset (old_top, old_size), CHUNK_HDR_SZ);
                set_head (old_top, old_size | PREV_INUSE | NON_MAIN_ARENA);
@@ -1136,7 +1406,7 @@ index fe570d56..6061cf52 100644
              }
            else
              {
-@@ -2515,7 +3356,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+@@ -2515,7 +3616,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
                        /* If possible, release the rest. */
                        if (old_size >= MINSIZE)
                          {
@@ -1151,7 +1421,7 @@ index fe570d56..6061cf52 100644
                          }
                      }
                  }
-@@ -2534,6 +3382,13 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+@@ -2534,6 +3642,13 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
    /* check that one of the above allocation paths succeeded */
    if ((unsigned long) (size) >= (unsigned long) (nb + MINSIZE))
      {
@@ -1165,47 +1435,47 @@ index fe570d56..6061cf52 100644
        remainder_size = size - nb;
        remainder = chunk_at_offset (p, nb);
        av->top = remainder;
-@@ -3705,6 +4560,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3705,6 +4820,9 @@ _int_malloc (mstate av, size_t bytes)
                victim == av->last_remainder &&
                (unsigned long) (size) > (unsigned long) (nb + MINSIZE))
              {
-+              if (__glibc_unlikely (trim_enabled ()))
++              if (__glibc_unlikely (size >= TRIM_MIN_SIZE && trim_enabled ()))
 +                trim_note_alloc (av, victim, size, nb);
 +
                /* split and reattach remainder */
                remainder_size = size - nb;
                remainder = chunk_at_offset (victim, nb);
-@@ -3736,6 +4594,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3736,6 +4854,9 @@ _int_malloc (mstate av, size_t bytes)
  
            if (size == nb)
              {
-+              if (__glibc_unlikely (trim_enabled ()))
++              if (__glibc_unlikely (size >= TRIM_MIN_SIZE && trim_enabled ()))
 +                trim_note_alloc (av, victim, size, nb);
 +
                set_inuse_bit_at_offset (victim, size);
                if (av != &main_arena)
  		set_non_main_arena (victim);
-@@ -3850,6 +4711,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3850,6 +4971,9 @@ _int_malloc (mstate av, size_t bytes)
                remainder_size = size - nb;
                unlink_chunk (av, victim);
  
-+              if (__glibc_unlikely (trim_enabled ()))
++              if (__glibc_unlikely (size >= TRIM_MIN_SIZE && trim_enabled ()))
 +                trim_note_alloc (av, victim, size, nb);
 +
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -3952,6 +4816,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3952,6 +5076,9 @@ _int_malloc (mstate av, size_t bytes)
                /* unlink */
                unlink_chunk (av, victim);
  
-+              if (__glibc_unlikely (trim_enabled ()))
++              if (__glibc_unlikely (size >= TRIM_MIN_SIZE && trim_enabled ()))
 +                trim_note_alloc (av, victim, size, nb);
 +
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -4020,6 +4887,10 @@ _int_malloc (mstate av, size_t bytes)
+@@ -4020,6 +5147,10 @@ _int_malloc (mstate av, size_t bytes)
  
        if ((unsigned long) (size) >= (unsigned long) (nb + MINSIZE))
          {
@@ -1216,7 +1486,7 @@ index fe570d56..6061cf52 100644
            remainder_size = size - nb;
            remainder = chunk_at_offset (victim, nb);
            av->top = remainder;
-@@ -4128,9 +4999,11 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
+@@ -4128,9 +5259,11 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
    free_perturb (chunk2mem(p), size - CHUNK_HDR_SZ);
  
    /* Consolidate backward.  */
@@ -1228,41 +1498,78 @@ index fe570d56..6061cf52 100644
        size += prevsize;
        p = chunk_at_offset(p, -((long) prevsize));
        if (__glibc_unlikely (chunksize(p) != prevsize))
-@@ -4140,6 +5013,8 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
+@@ -4139,7 +5272,11 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
+     }
  
    /* Write the chunk header, maybe after merging with the following chunk.  */
++  INTERNAL_SIZE_T before = size;
    size = _int_free_create_chunk (av, p, size, nextchunk, nextsize);
-+  if (__glibc_unlikely (trim_enabled ()) && merged_back != 0 && p == av->top)
-+    trim_note_top (av, p, merged_back);
++  if (__glibc_unlikely (size >= TRIM_MIN_SIZE && trim_enabled ())
++      && !trim_keeps_record (av, p, size, merged_back, before))
++    trim_note_freed (av, p, size, merged_back, before);
    _int_free_maybe_trim (av, size);
  }
  
-@@ -4204,6 +5079,9 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
-       set_head(p, size | PREV_INUSE);
-       set_foot(p, size);
+@@ -4219,6 +5356,41 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
+   return size;
+ }
  
-+      if (__glibc_unlikely (trim_enabled ()))
-+	trim_note_free (av, p, size);
++/* The parts of _int_free_maybe_trim for the release of idle free pages.
++   They are not inlined, so that _int_free_maybe_trim stays as small as
++   it was and costs no more when the release is disabled.
 +
-       check_free_chunk(av, p);
-     }
-   else
-@@ -4248,6 +5126,14 @@ _int_free_maybe_trim (mstate av, INTERNAL_SIZE_T size)
++   trim_note_freed keeps the record of when the memory in P became free.
++   P is the free chunk of SIZE bytes that free has just created, or the
++   top chunk if it was merged into it.  It contains the free chunk of
++   MERGED_BACK bytes before the memory just freed, or none if
++   MERGED_BACK is 0, and is followed by a free chunk that it was merged
++   with if SIZE is larger than BEFORE.  This must run before the top
++   chunk is trimmed, which can unmap P.  */
++static void __attribute_noinline__
++trim_note_freed (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
++		 INTERNAL_SIZE_T merged_back, INTERNAL_SIZE_T before)
++{
++  if (p == av->top)
++    trim_note_top (av, p, merged_back);
++  else
++    trim_note_free (av, p, size, merged_back, chunk_at_offset (p, before),
++		    size - before);
++}
++
++/* trim_after_free runs after the top chunk has been trimmed, when
++   _int_free_maybe_trim sees that the range of released pages of the top
++   chunk may have to be clamped, or that trim_release_idle has a time to
++   work with or may read the clock.  The check is inlined, so that frees
++   in a row only count down trim_skip.  */
++static void __attribute_noinline__
++trim_after_free (mstate av)
++{
++  trim_clamp_top (av);
++  if (av->trim_free_time != 0 || av->trim_skip <= 0)
++    trim_release_idle (av);
++}
++
+ /* If the total unused topmost memory exceeds trim threshold, ask malloc_trim
+    to reduce top.  */
+ static void
+@@ -4248,6 +5420,16 @@ _int_free_maybe_trim (mstate av, INTERNAL_SIZE_T size)
  	  heap_trim (heap, mp_.top_pad);
  	}
  
 +      /* Also release free memory below the top that has stayed unused
-+	 for a while.  */
-+      if (__glibc_unlikely (trim_enabled ()))
-+	{
-+	  trim_clamp_top (av);
-+	  trim_release_idle (av);
-+	}
++	 for a while.  This is the only place where that happens, see
++	 TRIM_MIN_SIZE.  */
++      /* Count down trim_skip first, so that a range of released pages
++	 in the top chunk does not keep it from reaching 0.  */
++      if (__glibc_unlikely (trim_enabled ())
++	  && (--av->trim_skip <= 0 || av->trim_free_time != 0
++	      || av->trim_top_end != 0))
++	trim_after_free (av);
 +
        __set_errno (err);
      }
  }
-@@ -4269,6 +5155,12 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4269,6 +5451,12 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
    mchunkptr        remainder;       /* extra space at end of newp */
    unsigned long    remainder_size;  /* its size */
  
@@ -1275,7 +1582,7 @@ index fe570d56..6061cf52 100644
    /* oldmem size */
    if (__glibc_unlikely (chunksize_nomask (oldp) <= CHUNK_HDR_SZ
                          || oldsize >= av->system_mem
-@@ -4300,6 +5192,10 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4300,6 +5488,10 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
            (unsigned long) (newsize = oldsize + nextsize) >=
            (unsigned long) (nb + MINSIZE))
          {
@@ -1286,10 +1593,12 @@ index fe570d56..6061cf52 100644
            set_head_size (oldp, nb | (av != &main_arena ? NON_MAIN_ARENA : 0));
            av->top = chunk_at_offset (oldp, nb);
            set_head (av->top, (newsize - nb) | PREV_INUSE);
-@@ -4314,6 +5210,14 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
-                (unsigned long) (nb))
+@@ -4315,6 +5507,16 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
          {
            newp = oldp;
+           unlink_chunk (av, next);
++          /* After unlink_chunk, which reads the bin links that
++             trim_note_alloc can write to.  */
 +          if (__glibc_unlikely (trim_enabled ()))
 +            {
 +              trim_note_alloc (av, next, nextsize, nb - oldsize);
@@ -1298,10 +1607,10 @@ index fe570d56..6061cf52 100644
 +                                                              nb - oldsize),
 +                                             &trim_freed, &trim_released);
 +            }
-           unlink_chunk (av, next);
          }
  
-@@ -4365,7 +5269,21 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+       /* allocate, copy, free */
+@@ -4365,7 +5567,21 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
                  (av != &main_arena ? NON_MAIN_ARENA : 0));
        /* Mark remainder as inuse so free() won't complain */
        set_inuse_bit_at_offset (remainder, remainder_size);
@@ -1323,7 +1632,7 @@ index fe570d56..6061cf52 100644
      }
  
    check_inuse_chunk (av, newp);
-@@ -4394,7 +5312,14 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
+@@ -4394,7 +5610,14 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
       power of 2, so it tops out at (PTRDIFF_MAX >> 1) + 1, leaving plenty of
       space to add MINSIZE and whatever checked_request2size adds to BYTES to
       get NB.  Consequently, total below also does not overflow.  */
@@ -1338,7 +1647,16 @@ index fe570d56..6061cf52 100644
  
    if (m == NULL)
      return NULL;
-@@ -4439,6 +5364,9 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
+@@ -4434,11 +5657,17 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
+       mchunkptr nextchunk = chunk_at_offset (p, size);
+       mchunkptr remainder = chunk_at_offset (p, nb);
+       set_head_size (p, nb);
+-      size = _int_free_create_chunk (av, remainder, size - nb, nextchunk,
++      INTERNAL_SIZE_T rest = size - nb;
++      size = _int_free_create_chunk (av, remainder, rest, nextchunk,
+ 				     chunksize (nextchunk));
++      if (__glibc_unlikely (size >= TRIM_MIN_SIZE && trim_enabled ()))
++	trim_note_freed (av, remainder, size, 0, rest);
        _int_free_maybe_trim (av, size);
      }
  
@@ -1348,7 +1666,7 @@ index fe570d56..6061cf52 100644
    check_inuse_chunk (av, p);
    return chunk2mem (p);
  }
-@@ -4497,15 +5425,29 @@ mtrim (mstate av, size_t pad)
+@@ -4497,15 +5726,29 @@ mtrim (mstate av, size_t pad)
          mbinptr bin = bin_at (av, i);
  
          /* A failed madvise counts as well, since it may have returned
@@ -1383,7 +1701,7 @@ index fe570d56..6061cf52 100644
  
  #else
    return result;
-@@ -4812,6 +5754,14 @@ do_set_mxfast (size_t value)
+@@ -4812,6 +6055,14 @@ do_set_mxfast (size_t value)
    return 1;
  }
  
@@ -1686,6 +2004,23 @@ index b53cfbf4..0ba2ebe1 100644
  @deftp Tunable glibc.malloc.mmap_max
  This tunable supersedes the @env{MALLOC_MMAP_MAX_} environment variable and is
  identical in features.
+diff --git a/sysdeps/mach/hurd/malloc-machine.h b/sysdeps/mach/hurd/malloc-machine.h
+index ba2ab36f..6d8c4ea0 100644
+--- a/sysdeps/mach/hurd/malloc-machine.h
++++ b/sysdeps/mach/hurd/malloc-machine.h
+@@ -24,7 +24,11 @@
+ #include <libc-lock.h>
+ 
+ /* madvise is a stub on Hurd, so don't bother calling it.  Report
+-   success, so that callers that check the result do not try again.  */
++   success, so that callers that check the result do not try again.
++   With glibc.malloc.trim_overhead, free then still looks for idle free
++   chunks and counts them as released, which costs time within the
++   budget and releases nothing; the tunable is not refused here, since
++   it does no harm.  */
+ 
+ #include <sys/mman.h>
+ 
 -- 
 2.50.1 (Apple Git-155)
 
