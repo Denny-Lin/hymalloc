@@ -224,8 +224,13 @@ main (int argc, char **argv)
          the new peak is reached.  */
       double peak_start = now ();
       long peak_faults0 = minor_faults ();
+      /* Each peak draws its sizes from its own stream, so that every
+         configuration allocates the same peak in every cycle.  The
+         steady phase runs for a fixed time, so a faster allocator draws
+         more numbers from the steady stream there.  */
+      unsigned int peak_seed = seed ^ (0x9e3779b9u * (unsigned int) (c + 1));
       for (size_t i = 0; i < npeak; i++)
-        peak[i] = xmalloc_touch (random_size (&seed));
+        peak[i] = xmalloc_touch (random_size (&peak_seed));
       for (size_t i = 0; i < npins; i++)
         free (pins[i]);
       npins = 0;
