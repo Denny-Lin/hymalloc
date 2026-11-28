@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+#
+# make            build libhymalloc.so
+# make check      run the tests against it
+# make clean
+
+CC ?= gcc
+CFLAGS ?= -O2 -g
+PREFIX ?= /usr/local
+
+# As glibc builds malloc.c: thread-local variables in the initial-exec
+# model, calls inside the library not through the PLT, no stack
+# protector and no fortified string functions.
+HYMALLOC_CFLAGS = -fPIC -std=gnu11 -fgnu89-inline -fvisibility=hidden \
+	-fno-semantic-interposition -ftls-model=initial-exec \
+	-fno-stack-protector -U_FORTIFY_SOURCE \
+	-DUSE_TCACHE=1 -DMORECORE_CLEARS=2 \
+	-include src/compat/prelude.h -Isrc/compat -Isrc/glibc \
+	-Isrc/glibc/malloc -Isrc/glibc/include \
+	-Isrc/glibc/sysdeps/unix/sysv/linux -Isrc/glibc/sysdeps/nptl \
+	-Isrc/glibc/sysdeps/generic
+
+SOURCES = src/hymalloc.c $(wildcard src/compat/*.h src/compat/elf/*.h) \
+	$(shell find src/glibc -type f)
+
+TESTS = $(patsubst tests/%.c,build/%,$(wildcard tests/tst-*.c))
+
+all: libhymalloc.so
+
+libhymalloc.so: $(SOURCES)
+	$(CC) $(CFLAGS) $(HYMALLOC_CFLAGS) -shared -Wl,-z,defs -o $@ \
+		src/hymalloc.c $(LDFLAGS)
+
+build/%: tests/%.c tests/test.h
+	@mkdir -p build
+	$(CC) -O2 -g -Wall -pthread -o $@ $< $(LDFLAGS)
+
+check: libhymalloc.so $(TESTS)
+	@sh tests/run.sh $(abspath libhymalloc.so) $(TESTS)
+
+install: libhymalloc.so
+	install -D -m 755 libhymalloc.so $(DESTDIR)$(PREFIX)/lib/libhymalloc.so
+
+clean:
+	rm -rf libhymalloc.so build
+
+.PHONY: all check install clean

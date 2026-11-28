@@ -1,8 +1,0 @@
-make check in malloc, glibc 2.44 on aarch64-linux-gnu (Docker, Apple M5)
-
-upstream 2.44:                          319 PASS 42 UNSUPPORTED 
-patched, feature off:                   323 PASS 42 UNSUPPORTED 
-patched, trim_overhead=1000 for all:    323 PASS 42 UNSUPPORTED 
-patched, MALLOC_DEBUG=1, same setting:  323 PASS 42 UNSUPPORTED 
-
-No FAIL in any run.  UNSUPPORTED tests need hugetlb pages, which the VM does not have.

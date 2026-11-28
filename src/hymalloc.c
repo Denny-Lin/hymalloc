@@ -1,0 +1,425 @@
+/* hymalloc: the malloc of the GNU C Library, with the release of idle
+   free pages, built as a library of its own.  Preload it, or link
+   with it, to replace the malloc of the C library.
+
+   The malloc sources in glibc/ are copied unchanged from the glibc
+   branch, see scripts/sync-glibc.sh; compat/ provides what they take
+   from the rest of glibc.  This file sets up malloc, which glibc does
+   at startup, frees the cache and arena of each thread when it exits,
+   which glibc does in its thread exit, and locks malloc across fork,
+   which glibc does in fork.
+
+   SPDX-License-Identifier: LGPL-2.1-or-later  */
+
+#include "malloc/malloc.c"
+#include "sysdeps/unix/sysv/linux/hugepages.c"
+
+#undef __libc_malloc
+#undef __libc_free
+#undef __libc_calloc
+#undef __libc_realloc
+#undef __libc_memalign
+#undef __libc_valloc
+#undef __libc_pvalloc
+#undef __posix_memalign
+#undef aligned_alloc
+#undef free_sized
+#undef free_aligned_sized
+
+#include <limits.h>
+#include <pthread.h>
+#include <sched.h>
+#include <string.h>
+#include <sys/auxv.h>
+
+#define HYMALLOC_EXPORT __attribute__ ((visibility ("default")))
+
+size_t hymalloc_dl_pagesize;
+int hymalloc_secure;
+
+void
+hymalloc_fatal (const char *message)
+{
+  size_t n = strlen (message);
+  while (n > 0)
+    {
+      ssize_t w = write (STDERR_FILENO, message, n);
+      if (w <= 0)
+	break;
+      message += w;
+      n -= w;
+    }
+  write (STDERR_FILENO, "\n", 1);
+  abort ();
+}
+
+/* Tunables.  */
+
+struct hymalloc_tunable
+{
+  const char *name;
+  const char *alias;
+  bool is_signed;
+  intmax_t min;
+  uintmax_t max;
+  bool set;
+  tunable_num_t value;
+};
+
+/* As the malloc tunables in elf/dl-tunables.list of glibc.  */
+static struct hymalloc_tunable hymalloc_tunables[] =
+{
+  { "top_pad", "MALLOC_TOP_PAD_", false, 0, SIZE_MAX },
+  { "perturb", "MALLOC_PERTURB_", true, 0, 0xff },
+  { "mmap_threshold", "MALLOC_MMAP_THRESHOLD_", false, 0, SIZE_MAX },
+  { "trim_threshold", "MALLOC_TRIM_THRESHOLD_", false, 0, SIZE_MAX },
+  { "mmap_max", "MALLOC_MMAP_MAX_", true, 0, INT32_MAX },
+  { "arena_max", "MALLOC_ARENA_MAX", false, 1, SIZE_MAX },
+  { "arena_test", "MALLOC_ARENA_TEST", false, 1, SIZE_MAX },
+  { "tcache_max", NULL, false, 0, SIZE_MAX },
+  { "tcache_count", NULL, false, 0, SIZE_MAX },
+  { "hugetlb", NULL, false, 0, SIZE_MAX },
+  { "trim_overhead", NULL, true, 0, 1000 },
+};
+
+static struct hymalloc_tunable *
+hymalloc_tunable_find (const char *name, size_t len)
+{
+  for (size_t i = 0; i < sizeof hymalloc_tunables / sizeof hymalloc_tunables[0];
+       i++)
+    if (strlen (hymalloc_tunables[i].name) == len
+	&& memcmp (hymalloc_tunables[i].name, name, len) == 0)
+      return &hymalloc_tunables[i];
+  return NULL;
+}
+
+/* Set T from the number in [S, END), decimal or hexadecimal with 0x,
+   if it is valid and in range.  */
+static void
+hymalloc_tunable_parse (struct hymalloc_tunable *t, const char *s,
+			const char *end)
+{
+  bool negative = false;
+  uintmax_t value = 0;
+  unsigned int base = 10;
+
+  if (s < end && *s == '-')
+    {
+      negative = true;
+      s++;
+    }
+  if (end - s > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+    {
+      base = 16;
+      s += 2;
+    }
+  if (s == end)
+    return;
+  for (; s < end; s++)
+    {
+      unsigned int digit;
+      if (*s >= '0' && *s <= '9')
+	digit = *s - '0';
+      else if (base == 16 && *s >= 'a' && *s <= 'f')
+	digit = *s - 'a' + 10;
+      else if (base == 16 && *s >= 'A' && *s <= 'F')
+	digit = *s - 'A' + 10;
+      else
+	return;
+      if (value > (UINTMAX_MAX - digit) / base)
+	return;
+      value = value * base + digit;
+    }
+
+  if (negative)
+    {
+      if (!t->is_signed || value > (uintmax_t) INTMAX_MAX
+	  || -(intmax_t) value < t->min)
+	return;
+      t->value = -(intmax_t) value;
+    }
+  else
+    {
+      if (value > t->max || (t->min > 0 && value < (uintmax_t) t->min))
+	return;
+      t->value = (tunable_num_t) value;
+    }
+  t->set = true;
+}
+
+/* Read the environment.  As glibc, ignore it in programs that run with
+   more privileges than their caller.  Entries in GLIBC_TUNABLES win over
+   the MALLOC_* variables.  */
+static void
+hymalloc_tunables_init (void)
+{
+  if (hymalloc_secure)
+    return;
+
+  for (size_t i = 0; i < sizeof hymalloc_tunables / sizeof hymalloc_tunables[0];
+       i++)
+    {
+      struct hymalloc_tunable *t = &hymalloc_tunables[i];
+      const char *s = t->alias != NULL ? getenv (t->alias) : NULL;
+      if (s != NULL)
+	hymalloc_tunable_parse (t, s, s + strlen (s));
+    }
+
+  static const char prefix[] = "glibc.malloc.";
+  const char *s = getenv ("GLIBC_TUNABLES");
+  while (s != NULL && *s != '\0')
+    {
+      const char *end = strchr (s, ':');
+      if (end == NULL)
+	end = s + strlen (s);
+      const char *eq = memchr (s, '=', end - s);
+      if (eq != NULL && (size_t) (eq - s) > sizeof prefix - 1
+	  && memcmp (s, prefix, sizeof prefix - 1) == 0)
+	{
+	  struct hymalloc_tunable *t
+	    = hymalloc_tunable_find (s + sizeof prefix - 1,
+				     eq - s - (sizeof prefix - 1));
+	  if (t != NULL)
+	    hymalloc_tunable_parse (t, eq + 1, end);
+	}
+      s = *end == ':' ? end + 1 : end;
+    }
+}
+
+void
+hymalloc_tunable_get (const char *name, tunable_callback_t callback)
+{
+  struct hymalloc_tunable *t = hymalloc_tunable_find (name, strlen (name));
+  if (t != NULL && t->set)
+    {
+      tunable_val_t val = { .numval = t->value };
+      callback (&val);
+    }
+}
+
+bool
+hymalloc_tunable_is_set (const char *name)
+{
+  struct hymalloc_tunable *t = hymalloc_tunable_find (name, strlen (name));
+  return t != NULL && t->set;
+}
+
+/* Setting up.  */
+
+/* 0 before the library is set up, 1 while it is, 2 after.  */
+static int hymalloc_state;
+static pthread_key_t hymalloc_key;
+/* Whether the calling thread is registered for hymalloc_thread_exit.  */
+static __thread bool hymalloc_thread_ready attribute_tls_model_ie;
+
+static void
+hymalloc_thread_exit (void *unused)
+{
+  (void) unused;
+  /* A later destructor that calls malloc registers the thread again,
+     and this runs again.  */
+  hymalloc_thread_ready = false;
+  __malloc_arena_thread_freeres ();
+}
+
+static void __attribute__ ((noinline, cold))
+hymalloc_setup (void)
+{
+  int state = 0;
+  if (!__atomic_compare_exchange_n (&hymalloc_state, &state, 1, 0,
+				    __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+    {
+      /* Another thread sets the library up; nothing in it calls malloc.  */
+      while (__atomic_load_n (&hymalloc_state, __ATOMIC_ACQUIRE) != 2)
+	sched_yield ();
+      return;
+    }
+
+  hymalloc_dl_pagesize = getauxval (AT_PAGESZ);
+  if (hymalloc_dl_pagesize == 0)
+    hymalloc_dl_pagesize = sysconf (_SC_PAGESIZE);
+  hymalloc_secure = getauxval (AT_SECURE) != 0;
+  hymalloc_tunables_init ();
+  __ptmalloc_init ();
+  if (pthread_key_create (&hymalloc_key, hymalloc_thread_exit) != 0)
+    hymalloc_fatal ("hymalloc: cannot create the thread key");
+  __atomic_store_n (&hymalloc_state, 2, __ATOMIC_RELEASE);
+
+  /* pthread_atfork calls malloc, so it comes once malloc works.  The
+     handlers that are registered first run last before fork and first
+     after it, so that the others can call malloc.  */
+  if (pthread_atfork (__malloc_fork_lock_parent, __malloc_fork_unlock_parent,
+		      __malloc_fork_unlock_child) != 0)
+    hymalloc_fatal ("hymalloc: cannot register the fork handlers");
+}
+
+static void __attribute__ ((noinline, cold))
+hymalloc_thread_setup (void)
+{
+  hymalloc_thread_ready = true;
+  if (__atomic_load_n (&hymalloc_state, __ATOMIC_ACQUIRE) != 2)
+    hymalloc_setup ();
+  pthread_setspecific (hymalloc_key, (void *) 1);
+}
+
+/* Each entry point checks one thread-local flag, which is set once the
+   library is set up and the thread is registered.  */
+#define HYMALLOC_ENTRY()						      \
+  do {									      \
+    if (__glibc_unlikely (!hymalloc_thread_ready))			      \
+      hymalloc_thread_setup ();						      \
+  } while (0)
+
+/* The public functions.  */
+
+HYMALLOC_EXPORT void *
+malloc (size_t bytes)
+{
+  HYMALLOC_ENTRY ();
+  return hymalloc_glibc_malloc (bytes);
+}
+
+HYMALLOC_EXPORT void
+free (void *mem)
+{
+  HYMALLOC_ENTRY ();
+  hymalloc_glibc_free (mem);
+}
+
+HYMALLOC_EXPORT void *
+calloc (size_t n, size_t elem_size)
+{
+  HYMALLOC_ENTRY ();
+  return hymalloc_glibc_calloc (n, elem_size);
+}
+
+HYMALLOC_EXPORT void *
+realloc (void *oldmem, size_t bytes)
+{
+  HYMALLOC_ENTRY ();
+  return hymalloc_glibc_realloc (oldmem, bytes);
+}
+
+HYMALLOC_EXPORT void *
+reallocarray (void *oldmem, size_t nmemb, size_t elem_size)
+{
+  size_t bytes;
+  if (__builtin_mul_overflow (nmemb, elem_size, &bytes))
+    {
+      __set_errno (ENOMEM);
+      return NULL;
+    }
+  return realloc (oldmem, bytes);
+}
+
+HYMALLOC_EXPORT void *
+memalign (size_t alignment, size_t bytes)
+{
+  HYMALLOC_ENTRY ();
+  return hymalloc_glibc_memalign (alignment, bytes);
+}
+
+HYMALLOC_EXPORT int
+posix_memalign (void **memptr, size_t alignment, size_t size)
+{
+  HYMALLOC_ENTRY ();
+  return hymalloc_glibc_posix_memalign (memptr, alignment, size);
+}
+
+HYMALLOC_EXPORT void *
+aligned_alloc (size_t alignment, size_t bytes)
+{
+  HYMALLOC_ENTRY ();
+  return hymalloc_glibc_aligned_alloc (alignment, bytes);
+}
+
+HYMALLOC_EXPORT void *
+valloc (size_t bytes)
+{
+  HYMALLOC_ENTRY ();
+  return hymalloc_glibc_valloc (bytes);
+}
+
+HYMALLOC_EXPORT void *
+pvalloc (size_t bytes)
+{
+  HYMALLOC_ENTRY ();
+  return hymalloc_glibc_pvalloc (bytes);
+}
+
+HYMALLOC_EXPORT void
+free_sized (void *mem, size_t size)
+{
+  HYMALLOC_ENTRY ();
+  hymalloc_glibc_free_sized (mem, size);
+}
+
+HYMALLOC_EXPORT void
+free_aligned_sized (void *mem, size_t alignment, size_t size)
+{
+  HYMALLOC_ENTRY ();
+  hymalloc_glibc_free_aligned_sized (mem, alignment, size);
+}
+
+HYMALLOC_EXPORT size_t
+malloc_usable_size (void *mem)
+{
+  HYMALLOC_ENTRY ();
+  return __malloc_usable_size (mem);
+}
+
+HYMALLOC_EXPORT int
+malloc_trim (size_t pad)
+{
+  HYMALLOC_ENTRY ();
+  return __malloc_trim (pad);
+}
+
+HYMALLOC_EXPORT int
+mallopt (int param, int value)
+{
+  HYMALLOC_ENTRY ();
+  return __libc_mallopt (param, value);
+}
+
+HYMALLOC_EXPORT struct mallinfo
+mallinfo (void)
+{
+  HYMALLOC_ENTRY ();
+  return __libc_mallinfo ();
+}
+
+HYMALLOC_EXPORT struct mallinfo2
+mallinfo2 (void)
+{
+  HYMALLOC_ENTRY ();
+  return __libc_mallinfo2 ();
+}
+
+HYMALLOC_EXPORT void
+malloc_stats (void)
+{
+  HYMALLOC_ENTRY ();
+  __malloc_stats ();
+}
+
+HYMALLOC_EXPORT int
+malloc_info (int options, FILE *fp)
+{
+  HYMALLOC_ENTRY ();
+  return __malloc_info (options, fp);
+}
+
+/* The names under which glibc exports its entry points, which some
+   programs and libraries call directly.  */
+#define HYMALLOC_ALIAS(name, aliasname) \
+  extern __typeof (name) aliasname \
+    __attribute__ ((alias (#name), visibility ("default")));
+HYMALLOC_ALIAS (malloc, __libc_malloc)
+HYMALLOC_ALIAS (free, __libc_free)
+HYMALLOC_ALIAS (calloc, __libc_calloc)
+HYMALLOC_ALIAS (realloc, __libc_realloc)
+HYMALLOC_ALIAS (memalign, __libc_memalign)
+HYMALLOC_ALIAS (valloc, __libc_valloc)
+HYMALLOC_ALIAS (pvalloc, __libc_pvalloc)
+HYMALLOC_ALIAS (posix_memalign, __posix_memalign)

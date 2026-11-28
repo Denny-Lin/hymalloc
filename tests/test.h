@@ -1,0 +1,81 @@
+/* Helpers for the tests of libhymalloc.
+   SPDX-License-Identifier: LGPL-2.1-or-later  */
+
+#ifndef HYMALLOC_TEST_H
+#define HYMALLOC_TEST_H
+
+#define _GNU_SOURCE 1
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define FAIL(...)							      \
+  do {									      \
+    fprintf (stderr, "%s:%d: ", __FILE__, __LINE__);			      \
+    fprintf (stderr, __VA_ARGS__);					      \
+    fputc ('\n', stderr);						      \
+    exit (1);								      \
+  } while (0)
+
+#define CHECK(expr)							      \
+  do {									      \
+    if (!(expr))							      \
+      FAIL ("check failed: %s", #expr);					      \
+  } while (0)
+
+#define UNSUPPORTED(...)						      \
+  do {									      \
+    printf ("unsupported: ");						      \
+    printf (__VA_ARGS__);						      \
+    putchar ('\n');							      \
+    exit (77);								      \
+  } while (0)
+
+static inline void *
+xmalloc (size_t n)
+{
+  void *p = malloc (n);
+  if (p == NULL)
+    FAIL ("malloc (%zu) failed", n);
+  return p;
+}
+
+/* Return P as a pointer that the compiler does not track, to look at
+   the pages of a block after it has been freed.  */
+static inline char *
+address_of (void *p)
+{
+  char *a = p;
+  __asm__ ("" : "+r" (a));
+  return a;
+}
+
+/* Fail unless malloc is the one of libhymalloc, so that a test never
+   passes on the malloc of the C library by mistake.  */
+static inline void
+check_hymalloc (void)
+{
+  Dl_info info;
+  if (dladdr ((void *) malloc, &info) == 0 || info.dli_fname == NULL
+      || strstr (info.dli_fname, "libhymalloc") == NULL)
+    FAIL ("malloc does not come from libhymalloc but from %s",
+	  info.dli_fname != NULL ? info.dli_fname : "?");
+}
+
+/* Run the test again with GLIBC_TUNABLES set to TUNABLES, unless this is
+   that run already: the tunables are read before main.  */
+static inline void
+rerun_with_tunables (char **argv, const char *tunables)
+{
+  if (getenv ("HYMALLOC_TEST_RERUN") != NULL)
+    return;
+  setenv ("HYMALLOC_TEST_RERUN", "1", 1);
+  setenv ("GLIBC_TUNABLES", tunables, 1);
+  execv ("/proc/self/exe", argv);
+  FAIL ("execv: %s", strerror (errno));
+}
+
+#endif
