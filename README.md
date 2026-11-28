@@ -29,8 +29,9 @@ the library, and `./libhymalloc.so` prints its version.
 `make check` runs the tests. `make install` installs the library in
 `/usr/local/lib`.
 
-hymalloc needs Linux and glibc 2.32 or later. It is tested on aarch64
-with Ubuntu 24.04.
+hymalloc needs Linux and glibc 2.32 or later. The tests pass on
+x86_64 with Ubuntu 24.04, and on aarch64 with Ubuntu 24.04, Ubuntu
+22.04 and Debian 12.
 
 ## Results
 
@@ -75,7 +76,8 @@ mimalloc-bench showed no difference beyond noise.
 ## Author
 
 Hungyu Lin, <dennylin0707@gmail.com>. Questions and bug reports are
-welcome in the issues of this repository or by email.
+welcome in the issues of the
+[GitHub repository](https://github.com/Denny-Lin/hymalloc) or by email.
 
 ## Files
 
