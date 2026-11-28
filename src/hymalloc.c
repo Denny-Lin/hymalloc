@@ -321,16 +321,21 @@ static __thread enum hymalloc_thread_state hymalloc_thread_state
    that, but would depend on an internal interface of glibc; this is
    left as it is.
 
-   glibc runs each prepare handler without its lock of the handler list
-   and takes that lock again after it.  If another thread registers a
-   fork handler meanwhile and the list has to grow, that thread calls
-   malloc while it holds the lock, and waits for an arena that these
-   handlers have locked, while fork waits for the lock: the two hang.
-   It takes a fork and a registration that grows the list at the same
-   moment.  Allocators that replace malloc the same way, such as jemalloc
-   and the tcmalloc of gperftools, lock their arenas in a handler of
-   pthread_atfork too; avoiding it would mean replacing fork, so this is
-   left as it is.  */
+   More generally, glibc takes locks of its own in fork after the fork
+   handlers have run: that of the list of fork handlers again after each
+   handler, that of the NSS configuration, and those of the lists of
+   stdio streams.  Its own malloc is locked after all of them, because
+   code that holds one of them can call malloc.  The handlers here lock
+   the arenas before them.  So in a program with several threads, if one
+   thread forks while another holds one of those locks and waits for an
+   arena, for instance while it loads the NSS configuration, fork waits
+   for that lock and the other thread for the arena: the two hang.  The
+   window is the time from these handlers to the fork itself.
+
+   Allocators that replace malloc the same way, such as jemalloc and the
+   tcmalloc of gperftools, lock in a handler of pthread_atfork too.
+   Locking after the locks of glibc can only be done inside glibc, as in
+   the glibc branch, so this is left as it is; the README lists it.  */
 
 /* Whether the calling thread holds the locks of malloc for fork.  */
 static __thread bool hymalloc_fork_locked attribute_tls_model_ie;

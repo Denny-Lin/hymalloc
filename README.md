@@ -112,6 +112,13 @@ together, against the malloc of glibc in the same run.
   faster.
 - Preload the library or link with it; it cannot be loaded with
   `dlopen`.
+- In a program with several threads, `fork` can hang. The library
+  locks malloc in a fork handler, before glibc takes locks of its own
+  in `fork`; if another thread holds one of those and allocates at that
+  moment, for instance while it loads the NSS configuration, the two
+  wait for each other. jemalloc and the tcmalloc of gperftools lock the
+  same way. glibc locks its own malloc last, so the change as part of
+  glibc, on the `glibc` branch, does not have this limit.
 
 ## Author
 

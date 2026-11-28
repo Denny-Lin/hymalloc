@@ -3009,12 +3009,15 @@ trim_release_idle (mstate av)
       trim_flush_reused (av, now);
       trim_update_delay (av, now);
     }
-  /* The cap comes after the probe and the faults of the window are paid.
-     After a long idle time, a probe made on waking is then paid from
-     time that the cap would have dropped, and the faults of the window
-     that ends cannot be told apart into those before and after the idle
-     time.  This shifts a few milliseconds of credit at most, so it is
-     left as it is.  */
+  /* The cap comes after the probe and the faults of the window that ends
+     are paid.  Those faults cannot be told apart into the ones before
+     and the ones after an idle time, so after a long idle time, faults
+     and a probe that come once the program is awake are paid from the
+     idle time as well, also from the part that the cap would have
+     dropped: with 1%, after 30 s idle and faults of 150 ms, the credit
+     is 100 ms where paying in the order of time would leave -50 ms.
+     Over the whole time, the arena still spends no more than its
+     budget, so this is left as it is.  */
   av->trim_credit = MIN (av->trim_credit,
 			 ((int64_t) TRIM_CREDIT_WINDOWS * TRIM_WINDOW * 1000
 			  * mp_.trim_overhead));
