@@ -163,22 +163,28 @@ hymalloc_tunable_find (const char *name, size_t len)
   return NULL;
 }
 
-/* Set T from the number in [S, END), decimal or hexadecimal with 0x,
-   if it is valid and in range.  */
+/* Set T from the number in [S, END), if it is valid and in range.  As
+   _dl_strtoul in glibc, which reads GLIBC_TUNABLES: blanks and a sign
+   may come first, and 0x starts a hexadecimal number and 0 an octal
+   one, so that a value means the same to the library as to glibc.  */
 static void
 hymalloc_tunable_parse (struct hymalloc_tunable *t, const char *s,
 			const char *end)
 {
   bool negative = false;
   uintmax_t value = 0;
-  unsigned int base = 10;
 
-  if (s < end && *s == '-')
+  while (s < end && (*s == ' ' || *s == '\t'))
+    s++;
+  if (s < end && (*s == '-' || *s == '+'))
     {
-      negative = true;
+      negative = *s == '-';
       s++;
     }
-  if (end - s > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+  if (s == end)
+    return;
+  unsigned int base = *s == '0' ? 8 : 10;
+  if (end - s >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
     {
       base = 16;
       s += 2;
@@ -196,7 +202,7 @@ hymalloc_tunable_parse (struct hymalloc_tunable *t, const char *s,
 	digit = *s - 'A' + 10;
       else
 	return;
-      if (value > (UINTMAX_MAX - digit) / base)
+      if (digit >= base || value > (UINTMAX_MAX - digit) / base)
 	return;
       value = value * base + digit;
     }

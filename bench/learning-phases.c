@@ -36,6 +36,7 @@
    pages.  */
 
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <stdint.h>
@@ -114,21 +115,33 @@ resident_pct (void)
         continue;
       size_t n = (end - first) / pagesize;
       if (mincore ((void *) first, end - first, vec) == 0)
-        for (size_t j = 0; j < n; j++)
-          resident += vec[j] & 1;
-      else
-        /* Part of the block is no longer mapped, which an allocator does
-           when it returns memory with munmap.  Look at each page; one
-           that is not mapped is not resident.  */
-        for (size_t j = 0; j < n; j++)
-          {
-            unsigned char v;
-            if (mincore ((void *) (first + j * pagesize), pagesize, &v) == 0)
-              resident += v & 1;
-          }
-      total += n;
+        {
+          for (size_t j = 0; j < n; j++)
+            resident += vec[j] & 1;
+          total += n;
+          continue;
+        }
+      /* Part of the block may no longer be mapped, which an allocator
+         does when it returns memory with munmap.  Look at each page: one
+         that is not mapped (ENOMEM) is not resident; one that cannot be
+         looked at for another reason is left out.  */
+      for (size_t j = 0; j < n; j++)
+        {
+          unsigned char v;
+          int r, tries = 0;
+          while ((r = mincore ((void *) (first + j * pagesize), pagesize,
+                               &v)) != 0
+                 && errno == EAGAIN && ++tries < 3)
+            ;
+          if (r == 0)
+            resident += v & 1;
+          else if (errno != ENOMEM)
+            continue;
+          total++;
+        }
     }
-  return total ? 100.0 * resident / total : 100.0;
+  /* -1 if no page could be looked at.  */
+  return total ? 100.0 * resident / total : -1.0;
 }
 
 /* Time spent in free and malloc_trim in this cycle, in ms.  */
