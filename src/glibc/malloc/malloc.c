@@ -2854,13 +2854,26 @@ trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
      part after P that _int_memalign freed went back into the top chunk,
      the released pages of that part are in the top chunk again.
      trim_note_top_alloc moved the start of the released range past
-     them, so move it back, so that they are counted when malloc uses
-     them again.  */
+     them, or trim_clamp_top dropped the range if they were all of it, so
+     give them back to the range, so that they are counted when malloc
+     uses them again.  Not with perturb, which wrote to them when
+     _int_malloc took them.  */
   uintptr_t tail = MAX (ALIGN_UP ((uintptr_t) p + nb, ps),
 			av->trim_held_from);
-  if (av->trim_held_top && (uintptr_t) av->top == (uintptr_t) p + nb
-      && tail < MIN (av->trim_held_to, av->trim_top_end))
-    av->trim_top_start = MIN (av->trim_top_start, tail);
+  if (av->trim_held_top && perturb_byte == 0
+      && (uintptr_t) av->top == (uintptr_t) p + nb
+      && tail < av->trim_held_to)
+    {
+      if (av->trim_top_end == 0)
+	{
+	  av->trim_top_start = tail;
+	  av->trim_top_end = av->trim_held_to;
+	  av->trim_top_freed = av->trim_held_freed;
+	}
+      else
+	av->trim_top_start = MIN (av->trim_top_start, tail);
+      trim_clamp_top (av);
+    }
 
   av->trim_held_to = 0;
   if (start >= end || !trim_now (&now) || now < freed)
@@ -2941,22 +2954,18 @@ trim_release_idle (mstate av)
       av->trim_next_bin = 1;
     }
 
-  /* Earn the budget for the time since the last call, and keep at most
-     TRIM_CREDIT_WINDOWS windows of it.  This happens on every call, also
-     while the delay is TRIM_DELAY_NEVER, when the probes are paid.  The
-     whole time pays off a debt first, so that how often this runs does
-     not change what is earned.  */
+  /* Earn the budget for the time since the last call.  This happens on
+     every call, also while the delay is TRIM_DELAY_NEVER, when the
+     probes are paid.  The whole time pays off what is owed, including the
+     faults of the window that ends below, before the credit is capped,
+     so that how often this runs does not change what is earned.  */
   if (now > av->trim_credit_time)
     {
-      int64_t cap = ((int64_t) TRIM_CREDIT_WINDOWS * TRIM_WINDOW * 1000
-		     * mp_.trim_overhead);
       /* At most 2^32 ms, about 50 days, which keeps the product far
 	 below INT64_MAX.  */
       uint64_t earned = MIN (now - av->trim_credit_time,
 			     (uint64_t) 1 << 32);
-      av->trim_credit = MIN (av->trim_credit
-			     + (int64_t) earned * 1000 * mp_.trim_overhead,
-			     cap);
+      av->trim_credit += (int64_t) earned * 1000 * mp_.trim_overhead;
       av->trim_credit_time = now;
     }
 
@@ -2997,6 +3006,9 @@ trim_release_idle (mstate av)
       trim_flush_reused (av, now);
       trim_update_delay (av, now);
     }
+  av->trim_credit = MIN (av->trim_credit,
+			 ((int64_t) TRIM_CREDIT_WINDOWS * TRIM_WINDOW * 1000
+			  * mp_.trim_overhead));
 
   /* Look for idle chunks at most twice per delay, not before
      trim_search_wait has passed, and at most once per millisecond, which

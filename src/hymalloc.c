@@ -311,7 +311,15 @@ static __thread enum hymalloc_thread_state hymalloc_thread_state
    Registered at the first call of malloc instead, they would run before
    a handler that a constructor had registered earlier, and fork would
    hang if that handler allocated.  Until malloc is set up, there is
-   nothing to lock.  */
+   nothing to lock.
+
+   Only one object can run its constructors first.  If the program also
+   loads another object linked with -z initfirst, and its constructor
+   registers a fork handler that allocates, that handler may run after
+   these lock malloc, and fork in a program with several threads can
+   hang.  Registering through an interposed __register_atfork would avoid
+   that, but would depend on an internal interface of glibc; this is
+   left as it is.  */
 
 /* Whether the calling thread holds the locks of malloc for fork.  */
 static __thread bool hymalloc_fork_locked attribute_tls_model_ie;
