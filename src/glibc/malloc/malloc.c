@@ -1624,6 +1624,19 @@ unlink_chunk (mstate av, mchunkptr p)
 /* Largest number of large frees that do not call trim_release_idle
    after one that read the clock, see trim_release_idle.  */
 #define TRIM_SKIP_MAX     256
+/* The budget that an arena has not spent is kept, up to the budget of
+   this many windows, so that the memory freed after a peak is released
+   sooner than at the rate of the budget.  */
+#define TRIM_CREDIT_WINDOWS 10
+/* The faults of memory that is used again are measured once this many
+   released pages have been used again in a window, see
+   trim_should_sample.  */
+#define TRIM_SAMPLE_AFTER (4 * TRIM_FAULT_PAGES)
+/* One attempt to release pages starts no release once it has spent the
+   budget of this many milliseconds, 1 ms with a budget of 1%.  It holds
+   the arena lock for about that long, plus the madvise of one chunk,
+   which is not split (see TRIM_MIN_SIZE).  */
+#define TRIM_ATTEMPT_MS   100
 
 /*
    NONCONTIGUOUS_BIT indicates that MORECORE does not return contiguous
@@ -1688,6 +1701,9 @@ struct malloc_state
   uint32_t trim_reused[TRIM_BUCKETS];
   /* Pages used again in this window after they had been released.  */
   uint32_t trim_refaulted;
+  /* Released pages used again since the last measurement of their
+     faults, over windows, see trim_should_sample.  */
+  uint32_t trim_since_sample;
   /* Time a free chunk stays unused before its pages are released, in
      milliseconds.  0 until the arena first uses this feature.  */
   uint32_t trim_delay;
@@ -1733,6 +1749,14 @@ struct malloc_state
   bool trim_probe_front;
   int trim_probe_bin;
   uint32_t trim_never_windows;
+  /* When trim_credit was last earned, in milliseconds.  */
+  uint64_t trim_credit_time;
+  /* The budget earned and not yet spent, in nanoseconds.  It is earned
+     at the rate of the budget, up to TRIM_CREDIT_WINDOWS windows of it,
+     and spent on releasing pages, on the probe, and on the page faults
+     of memory that is used again after it was released.  It can go below
+     zero, and then nothing is released until it is above zero again.  */
+  int64_t trim_credit;
   /* Shortest time between two attempts to release pages, in
      milliseconds, so that looking for idle chunks takes at most a
      quarter of the budget.  */
@@ -2198,7 +2222,18 @@ trim_check_release (mstate av)
    often too low under load.  The page that the original chunk started
    in was not released; if it is measured, the measurement is low once.
    This happens at most once per window, and each measurement counts
-   for a quarter of the estimate.  */
+   for a quarter of the estimate.
+
+   Each page is timed on its own, and the measurement is the median.
+   The first faults after the program has been idle can cost several
+   times more than the ones after them, and a mean over a few pages
+   would charge that to every page that is used again: in a program that
+   used 30 MB again after 1.5 s idle, the mean of 30 pages was 2.5 to
+   3.2 us, while the whole reuse cost about 1.1 us per page, so that a
+   budget that could pay for the release seemed too small.  The median
+   was about 1.8 us; see trim_should_sample for the rest of the
+   difference.  The two readings of the clock per page cost about a
+   microsecond in all, once a window.  */
 static void
 trim_sample_fault (mstate av, mchunkptr victim, uintptr_t from,
 		   uintptr_t to, uint64_t now)
@@ -2211,14 +2246,23 @@ trim_sample_fault (mstate av, mchunkptr victim, uintptr_t from,
     return;
   size_t n = MIN ((to - page + ps - 1) / ps, TRIM_FAULT_PAGES);
 
-  uint64_t start, end_time;
-  if (!trim_clock (&start))
-    return;
+  uint64_t times[TRIM_FAULT_PAGES];
   for (size_t j = 0; j < n; j++)
-    *(volatile char *) (page + j * ps) = 0;
-  if (!trim_clock (&end_time) || end_time <= start)
-    return;
-  uint64_t cost = MIN ((end_time - start) / n, UINT32_MAX);
+    {
+      uint64_t start, end_time;
+      if (!trim_clock (&start))
+	return;
+      *(volatile char *) (page + j * ps) = 0;
+      if (!trim_clock (&end_time) || end_time < start)
+	return;
+      /* Keep TIMES sorted.  */
+      uint64_t d = end_time - start;
+      size_t k = j;
+      for (; k > 0 && times[k - 1] > d; k--)
+	times[k] = times[k - 1];
+      times[k] = d;
+    }
+  uint64_t cost = MIN (times[n / 2], UINT32_MAX);
   cost = MAX (cost, 1);
 
   if (av->trim_last_sample == 0)
@@ -2226,6 +2270,33 @@ trim_sample_fault (mstate av, mchunkptr victim, uintptr_t from,
   else
     av->trim_fault_cost = (3 * (uint64_t) av->trim_fault_cost + cost) / 4;
   av->trim_last_sample = now;
+  av->trim_since_sample = 0;
+}
+
+/* Whether to measure the faults of released memory of arena AV that is
+   used again at time NOW: at most once per window, and only once
+   TRIM_SAMPLE_AFTER released pages have been used again since the last
+   measurement, before the allocation that would be measured, so that a
+   large allocation that comes first is not measured from its first
+   pages.  The count goes on over windows, so that an arena that uses one
+   large released chunk again per window is measured too.
+
+   The measurement can still fall on the first faults after the program
+   has been idle, which are all slower than the ones that follow: in a
+   program that used 30 MB again after 1.5 s idle, the median of the
+   first 30 pages was about 1.8 us, while the whole reuse cost about
+   1.1 us per page.  The estimate is then too high, and the arena
+   releases less than its budget would pay for, not more.  Measuring
+   later in a reuse would need to know where it ends; this is left as it
+   is.  An arena that uses fewer released pages again than
+   TRIM_SAMPLE_AFTER is not measured, and keeps the estimate of
+   trim_measure_fault; its faults cost little.  */
+static __always_inline bool
+trim_should_sample (mstate av, uint64_t now)
+{
+  return (av->trim_since_sample >= TRIM_SAMPLE_AFTER
+	  && (av->trim_last_sample == 0
+	      || now - av->trim_last_sample >= TRIM_WINDOW));
 }
 
 /* Count PAGES pages of arena AV that are used again after they had been
@@ -2306,9 +2377,10 @@ trim_count_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
   if (!trim_now (&now) || now < freed)
     return;
   trim_count_reused (av, pages, now - freed);
+  bool sample = trim_should_sample (av, now);
   av->trim_refaulted += pages;
-  if (av->trim_last_sample == 0
-      || now - av->trim_last_sample >= TRIM_WINDOW)
+  av->trim_since_sample += pages;
+  if (sample)
     trim_sample_fault (av, victim, (uintptr_t) victim,
 		       MIN ((uintptr_t) victim + nb,
 			    ALIGN_DOWN ((uintptr_t) victim + size, ps)),
@@ -2543,9 +2615,10 @@ trim_note_top_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T nb)
   while (i < TRIM_BUCKETS - 1 && now - freed >= (2U << i))
     i++;
   av->trim_reused[i] += pages;
+  bool sample = trim_should_sample (av, now);
   av->trim_refaulted += pages;
-  if (av->trim_last_sample == 0
-      || now - av->trim_last_sample >= TRIM_WINDOW)
+  av->trim_since_sample += pages;
+  if (sample)
     trim_sample_fault (av, victim, start, end, now);
 }
 
@@ -2670,7 +2743,10 @@ trim_measure_fault (mstate av)
     return;
   trim_probe_fault (av);
   if (trim_clock (&end) && end > start)
-    av->trim_release_time += end - start;
+    {
+      av->trim_release_time += end - start;
+      av->trim_credit -= end - start;
+    }
 }
 
 /* End the current window of arena AV at time NOW, in milliseconds, and
@@ -2694,8 +2770,24 @@ trim_update_delay (mstate av, uint64_t now)
       /* In the past windows, a page that was used again after being
 	 free for 2^I ms or more would have been released and faulted
 	 in again with a delay of 2^I ms.  Find the shortest delay whose
-	 cost stays within the budget for the same time, in
-	 nanoseconds.  */
+	 faults cost no more than the budget for the same time, in
+	 nanoseconds.
+
+	 The time to release pages does not count here.  It is paid from
+	 trim_credit, which pays the faults too, so that over
+	 TRIM_CREDIT_WINDOWS windows the arena spends no more than its
+	 budget.  Counted here as well, the release of memory freed after
+	 a peak, which is not used again, made the delay longer, and the
+	 arena stopped releasing for a few windows after each peak.
+
+	 With a large budget, this chooses short delays where memory is
+	 used again soon: in peak-then-steady with 5%, the delay was 4 ms
+	 and the program had 3.0 to 4.3 million page faults, against 0.9
+	 million with malloc_trim every second.  Charging each page that is
+	 used again its share of the release as well cut that to 2.1 to 2.8
+	 million, and the 99.9th percentile of the latency from 12 to 9 us,
+	 but with 1% the steady phase then kept 177 to 182 MB instead of 158
+	 to 160 MB, so it is not done.  */
       uint64_t budget = (av->trim_past_window_time * 1000
 			 * mp_.trim_overhead);
       uint32_t delay = TRIM_DELAY_NEVER;
@@ -2703,14 +2795,14 @@ trim_update_delay (mstate av, uint64_t now)
       for (int i = TRIM_BUCKETS - 1; i >= 0; i--)
 	{
 	  reused += av->trim_reused[i];
-	  if (av->trim_past_release_time + reused * fault > budget)
+	  if (reused * fault > budget)
 	    break;
 	  delay = 1U << i;
 	}
 
-      /* If the measured cost of this window alone was over its budget,
+      /* If the faults of this window alone cost more than its budget,
 	 back off whatever the estimate says.  */
-      uint64_t cost = av->trim_release_time + av->trim_refaulted * fault;
+      uint64_t cost = av->trim_refaulted * fault;
       if (cost > window * 1000 * mp_.trim_overhead
 	  && av->trim_delay != TRIM_DELAY_NEVER)
 	{
@@ -2724,6 +2816,8 @@ trim_update_delay (mstate av, uint64_t now)
 	LIBC_PROBE (memory_trim_delay, 3, av, av->trim_delay, delay);
       av->trim_delay = delay;
     }
+
+  av->trim_credit -= (int64_t) av->trim_refaulted * fault;
 
   /* Halve the sums so that older windows count less.  */
   for (int i = 0; i < TRIM_BUCKETS; i++)
@@ -2763,9 +2857,10 @@ trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
   av->trim_reused[i] += pages;
   if (av->trim_held_released)
     {
+      bool sample = trim_should_sample (av, now);
       av->trim_refaulted += pages;
-      if (av->trim_last_sample == 0
-	  || now - av->trim_last_sample >= TRIM_WINDOW)
+      av->trim_since_sample += pages;
+      if (sample)
 	trim_sample_fault (av, p, start, end, now);
     }
 }
@@ -2826,7 +2921,23 @@ trim_release_idle (mstate av)
       av->trim_delay = TRIM_DELAY_MAX;
       av->trim_window_start = now;
       av->trim_last_release = now;
+      av->trim_credit_time = now;
       av->trim_next_bin = 1;
+    }
+
+  /* Earn the budget for the time since the last call, up to
+     TRIM_CREDIT_WINDOWS windows of it.  This happens on every call, also
+     while the delay is TRIM_DELAY_NEVER, when the probes are paid.  */
+  if (now > av->trim_credit_time)
+    {
+      int64_t cap = ((int64_t) TRIM_CREDIT_WINDOWS * TRIM_WINDOW * 1000
+		     * mp_.trim_overhead);
+      uint64_t earned = MIN (now - av->trim_credit_time,
+			     (uint64_t) TRIM_CREDIT_WINDOWS * TRIM_WINDOW);
+      av->trim_credit = MIN (av->trim_credit
+			     + (int64_t) earned * 1000 * mp_.trim_overhead,
+			     cap);
+      av->trim_credit_time = now;
     }
 
   /* The delay can only be chosen once the cost of a page fault is
@@ -2875,31 +2986,30 @@ trim_release_idle (mstate av)
   if (av->trim_delay == TRIM_DELAY_NEVER || elapsed < MAX (interval, 1))
     return;
 
-  /* This attempt may spend the budget for the time since the last
-     one, in nanoseconds.  The time to look for idle chunks counts as
-     well as the time in madvise, and the arena lock is held for about
-     that long.  After a long time without an attempt, this can be the
-     budget for up to TRIM_PAUSE_MAX milliseconds, 100 ms with a budget
-     of 5%.  Spending it in smaller pieces would need more attempts, each
-     with its own clock reading and search; the average stays within the
-     budget either way.
+  /* Earn the budget for the time since the last attempt, and spend at
+     most the budget of TRIM_ATTEMPT_MS in this one.  The time to look
+     for idle chunks counts as well as the time in madvise, and the arena
+     lock is held for about that long.
 
-     What an attempt does not spend is not kept for later ones.  Keeping
-     it would release memory sooner after a peak: in peak-then-steady,
-     the steady phase then kept about 240 MB instead of 640 MB with 1%,
-     and 190 MB instead of 260 MB with 5%, at the same throughput.  But
-     the first attempt after each peak would then hold the arena lock for
-     up to TRIM_PAUSE_MAX milliseconds of budget, which other threads of
-     the arena would wait for, so it is not done.  */
-  uint64_t allowance =(MIN (elapsed, TRIM_PAUSE_MAX) * 1000
-			* mp_.trim_overhead);
+     Memory freed after a peak is released with the budget that the
+     arena saved before, so that it goes back within a few seconds
+     instead of at the rate of the budget: in peak-then-steady, with 1%,
+     the steady phase kept 156 to 160 MB instead of 207 MB.  The cost is that
+     within TRIM_CREDIT_WINDOWS windows, an arena can spend more than its
+     budget for a while; over that time, it spends no more than the
+     budget.  */
+  av->trim_last_release = now;
+  if (av->trim_credit <= 0)
+    return;
+  uint64_t allowance = MIN ((uint64_t) av->trim_credit,
+			    (uint64_t) TRIM_ATTEMPT_MS * 1000
+			    * mp_.trim_overhead);
   uint64_t start;
   uint64_t spent = 0;
   uint64_t madvise_time = 0;
   int looked = 0;
   if (!trim_clock (&start))
     return;
-  av->trim_last_release = now;
 
   /* Release pages of the base page size, as malloc_trim does.  This
      splits transparent huge pages that are only partly free.  */
@@ -2975,6 +3085,7 @@ trim_release_idle (mstate av)
     }
 
   av->trim_release_time += spent;
+  av->trim_credit -= spent;
 
   /* Wait long enough before the next attempt that looking for idle
      chunks takes at most a quarter of the budget.  */
