@@ -207,15 +207,19 @@ hymalloc_tunable_parse (struct hymalloc_tunable *t, const char *s,
       value = value * base + digit;
     }
 
-  if (negative)
+  /* As glibc, a negative value of an unsigned tunable wraps around:
+     glibc.malloc.trim_threshold=-1 is SIZE_MAX, which turns off the
+     trimming of the top of the heap.  */
+  if (negative && t->is_signed)
     {
-      if (!t->is_signed || value > (uintmax_t) INTMAX_MAX
-	  || -(intmax_t) value < t->min)
+      if (value > (uintmax_t) INTMAX_MAX || -(intmax_t) value < t->min)
 	return;
       t->value = -(intmax_t) value;
     }
   else
     {
+      if (negative)
+	value = -value;
       if (value > t->max || (t->min > 0 && value < (uintmax_t) t->min))
 	return;
       t->value = (tunable_num_t) value;

@@ -277,7 +277,11 @@ main (int argc, char **argv)
     return 1;
 
   pthread_t thr;
-  pthread_create (&thr, NULL, sampler, NULL);
+  if (pthread_create (&thr, NULL, sampler, NULL) != 0)
+    {
+      fprintf (stderr, "cannot create the sampler thread\n");
+      return 1;
+    }
 
   for (size_t i = 0; i < nwork; i++)
     work[i] = xmalloc_touch (random_size (&seed));

@@ -29,7 +29,8 @@
      label,phase,cycle,time_s,rss_before_reuse_mb,released_pct,
      release_ms,realloc_ms,resident_pct,free_ms
 
-   release_ms is -1 if the blocks were not released before reuse.
+   release_ms is -1 if the blocks were not released before reuse, and
+   resident_pct is -1 if mincore could not look at any page.
    resident_pct is the mean share of the pages of the freed blocks that
    stayed resident during the wait, and free_ms the time spent in free
    and malloc_trim during the cycle, which includes the time to release
@@ -238,11 +239,17 @@ main (int argc, char **argv)
                   timed_trim ();
                   last_trim = t;
                 }
-              pct = resident_pct ();
-              pct_sum += pct;
-              samples++;
-              if (release_ms < 0 && pct <= 10)
-                release_ms = now_ms () - freed;
+              /* A sample in which no page could be looked at is left
+                 out.  */
+              double p = resident_pct ();
+              if (p >= 0)
+                {
+                  pct = p;
+                  pct_sum += p;
+                  samples++;
+                  if (release_ms < 0 && p <= 10)
+                    release_ms = now_ms () - freed;
+                }
               double left = gap - (now_ms () - freed);
               sleep_ms (left < POLL_MS ? (left > 0 ? left : 0) : POLL_MS);
             }
@@ -255,7 +262,7 @@ main (int argc, char **argv)
 
           printf ("%s,%s,%d,%.3f,%.1f,%.1f,%.1f,%.2f,%.1f,%.3f\n", label,
                   phases[ph], cycle, (t0 - start) / 1e3, rss, 100 - pct,
-                  release_ms, realloc_ms, samples ? pct_sum / samples : 100,
+                  release_ms, realloc_ms, samples ? pct_sum / samples : -1,
                   free_time);
         }
     }
