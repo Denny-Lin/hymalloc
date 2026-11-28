@@ -1732,9 +1732,11 @@ struct malloc_state
      taken is held, the time it became free, whether it was released and
      the range of its pages that can have been released, so that
      _int_memalign counts the part it returns.  trim_held_to is 0 if
-     nothing is held.  */
+     nothing is held.  trim_held_top says whether the memory came from
+     the top chunk.  */
   bool trim_no_count;
   bool trim_held_released;
+  bool trim_held_top;
   uint64_t trim_held_freed;
   uintptr_t trim_held_from;
   uintptr_t trim_held_to;
@@ -2338,6 +2340,7 @@ trim_count_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
     {
       av->trim_held_freed = freed;
       av->trim_held_released = released;
+      av->trim_held_top = false;
       av->trim_held_from = first;
       av->trim_held_to = ALIGN_DOWN ((uintptr_t) victim + size, ps);
       return;
@@ -2600,6 +2603,7 @@ trim_note_top_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T nb)
     {
       av->trim_held_freed = av->trim_top_freed;
       av->trim_held_released = true;
+      av->trim_held_top = true;
       av->trim_held_from = ALIGN_DOWN (start, ps);
       av->trim_held_to = MIN (ALIGN_UP (end, ps), av->trim_top_end);
       return;
@@ -2846,6 +2850,18 @@ trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
   uint64_t now;
   uint64_t freed = av->trim_held_freed;
 
+  /* If the memory came from the released part of the top chunk, and the
+     part after P that _int_memalign freed went back into the top chunk,
+     the released pages of that part are in the top chunk again.
+     trim_note_top_alloc moved the start of the released range past
+     them, so move it back, so that they are counted when malloc uses
+     them again.  */
+  uintptr_t tail = MAX (ALIGN_UP ((uintptr_t) p + nb, ps),
+			av->trim_held_from);
+  if (av->trim_held_top && (uintptr_t) av->top == (uintptr_t) p + nb
+      && tail < MIN (av->trim_held_to, av->trim_top_end))
+    av->trim_top_start = MIN (av->trim_top_start, tail);
+
   av->trim_held_to = 0;
   if (start >= end || !trim_now (&now) || now < freed)
     return;
@@ -2925,15 +2941,19 @@ trim_release_idle (mstate av)
       av->trim_next_bin = 1;
     }
 
-  /* Earn the budget for the time since the last call, up to
+  /* Earn the budget for the time since the last call, and keep at most
      TRIM_CREDIT_WINDOWS windows of it.  This happens on every call, also
-     while the delay is TRIM_DELAY_NEVER, when the probes are paid.  */
+     while the delay is TRIM_DELAY_NEVER, when the probes are paid.  The
+     whole time pays off a debt first, so that how often this runs does
+     not change what is earned.  */
   if (now > av->trim_credit_time)
     {
       int64_t cap = ((int64_t) TRIM_CREDIT_WINDOWS * TRIM_WINDOW * 1000
 		     * mp_.trim_overhead);
+      /* At most 2^32 ms, about 50 days, which keeps the product far
+	 below INT64_MAX.  */
       uint64_t earned = MIN (now - av->trim_credit_time,
-			     (uint64_t) TRIM_CREDIT_WINDOWS * TRIM_WINDOW);
+			     (uint64_t) 1 << 32);
       av->trim_credit = MIN (av->trim_credit
 			     + (int64_t) earned * 1000 * mp_.trim_overhead,
 			     cap);
