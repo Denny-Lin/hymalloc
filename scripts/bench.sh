@@ -35,8 +35,16 @@ for i in $(seq "$rounds"); do
 	1%) preload=$lib; tunables=glibc.malloc.trim_overhead=10 ;;
 	5%) preload=$lib; tunables=glibc.malloc.trim_overhead=50 ;;
       esac
-      LD_PRELOAD=$preload GLIBC_TUNABLES=$tunables "$tmp/$b" 2>&1 \
-	| sed "s|^|$i $b $c |"
+      # The exit status is not lost in a pipe: the output goes to a file
+      # first, and a run that fails stops the script.
+      status=0
+      LD_PRELOAD=$preload GLIBC_TUNABLES=$tunables "$tmp/$b" \
+	> "$tmp/out" 2>&1 || status=$?
+      sed "s|^|$i $b $c |" "$tmp/out"
+      if [ $status -ne 0 ]; then
+	echo "$0: $b ($c) failed with status $status" >&2
+	exit 1
+      fi
     done
   done
 done

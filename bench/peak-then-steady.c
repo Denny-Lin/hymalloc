@@ -283,6 +283,10 @@ main (int argc, char **argv)
       return 1;
     }
 
+  /* The peaks draw from streams of their own, seeded from the seed as
+     given, since the steady phases use up SEED at the speed of the
+     allocator.  */
+  const unsigned int seed0 = seed;
   for (size_t i = 0; i < nwork; i++)
     work[i] = xmalloc_touch (random_size (&seed));
 
@@ -302,7 +306,7 @@ main (int argc, char **argv)
          configuration allocates the same peak in every cycle.  The
          steady phase runs for a fixed time, so a faster allocator draws
          more numbers from the steady stream there.  */
-      unsigned int peak_seed = seed ^ (0x9e3779b9u * (unsigned int) (c + 1));
+      unsigned int peak_seed = seed0 ^ (0x9e3779b9u * (unsigned int) (c + 1));
       for (size_t i = 0; i < npeak; i++)
         peak[i] = xmalloc_touch (random_size (&peak_seed));
       for (size_t i = 0; i < npins; i++)

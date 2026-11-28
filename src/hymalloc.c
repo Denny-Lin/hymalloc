@@ -218,8 +218,11 @@ hymalloc_tunable_parse (struct hymalloc_tunable *t, const char *s,
     }
   else
     {
+      /* The unsigned tunables are of type size_t, and glibc converts
+	 the negated number to that type before it checks the range, so
+	 that -1 is SIZE_MAX also where size_t is 32 bits.  */
       if (negative)
-	value = -value;
+	value = (size_t) -value;
       if (value > t->max || (t->min > 0 && value < (uintmax_t) t->min))
 	return;
       t->value = (tunable_num_t) value;
