@@ -61,9 +61,8 @@ static const char hymalloc_banner[] __attribute__ ((used)) =
   "trim_overhead is the time allowed for releasing idle memory, in tenths"
   " of a percent; 0, the default, turns it off.\n"
   "\n"
-  "Home page: <" HYMALLOC_URL ">\n"
-  "Questions and bug reports: <" HYMALLOC_URL "/issues>"
-  " or " HYMALLOC_EMAIL "\n";
+  "For bug reporting instructions, please see:\n"
+  "<" HYMALLOC_URL "/issues>.\n";
 
 static void
 hymalloc_write (const char *s)
@@ -280,8 +279,16 @@ hymalloc_tunable_is_set (const char *name)
 /* 0 before the library is set up, 1 while it is, 2 after.  */
 static int hymalloc_state;
 static pthread_key_t hymalloc_key;
-/* Whether the calling thread is registered for hymalloc_thread_exit.  */
-static __thread bool hymalloc_thread_ready attribute_tls_model_ie;
+static bool hymalloc_has_key;
+
+enum hymalloc_thread_state
+{
+  HYMALLOC_THREAD_NEW,
+  HYMALLOC_THREAD_READY,
+  HYMALLOC_THREAD_DETACH
+};
+static __thread enum hymalloc_thread_state hymalloc_thread_state
+  attribute_tls_model_ie;
 
 /* Locking malloc across fork.  glibc locks its malloc after all the
    fork handlers of the program have run, so that they can allocate.
@@ -344,14 +351,23 @@ hymalloc_load (void)
   hymalloc_register_fork ();
 }
 
+static void __attribute__ ((noinline, cold))
+hymalloc_release_thread_arena (void)
+{
+  int err = errno;
+  __malloc_arena_thread_freeres ();
+  __set_errno (err);
+}
+
 static void
 hymalloc_thread_exit (void *unused)
 {
   (void) unused;
-  /* A later destructor that calls malloc registers the thread again,
-     and this runs again.  */
-  hymalloc_thread_ready = false;
-  __malloc_arena_thread_freeres ();
+  /* A later destructor can allocate during the last TSD iteration.
+     Detach after each of those allocations, since this destructor may
+     not run again.  */
+  hymalloc_thread_state = HYMALLOC_THREAD_DETACH;
+  hymalloc_release_thread_arena ();
 }
 
 static void __attribute__ ((noinline, cold))
@@ -373,8 +389,7 @@ hymalloc_setup (void)
   hymalloc_secure = getauxval (AT_SECURE) != 0;
   hymalloc_tunables_init ();
   __ptmalloc_init ();
-  if (pthread_key_create (&hymalloc_key, hymalloc_thread_exit) != 0)
-    hymalloc_fatal ("cannot create the thread key");
+  hymalloc_has_key = pthread_key_create (&hymalloc_key, hymalloc_thread_exit) == 0;
   __atomic_store_n (&hymalloc_state, 2, __ATOMIC_RELEASE);
 
   /* Normally done when the library was loaded.  pthread_atfork can call
@@ -394,21 +409,43 @@ hymalloc_setup (void)
     }
 }
 
-static void __attribute__ ((noinline, cold))
+static bool __attribute__ ((noinline, cold))
 hymalloc_thread_setup (void)
 {
-  hymalloc_thread_ready = true;
+  if (hymalloc_thread_state == HYMALLOC_THREAD_DETACH)
+    return false;
+
+  int err = errno;
+  /* pthread_setspecific can allocate, so allow it to reenter malloc.  */
+  hymalloc_thread_state = HYMALLOC_THREAD_READY;
   if (__atomic_load_n (&hymalloc_state, __ATOMIC_ACQUIRE) != 2)
     hymalloc_setup ();
-  pthread_setspecific (hymalloc_key, (void *) 1);
+  /* Use the exit path if no destructor can be installed for this thread.  */
+  if (!hymalloc_has_key || pthread_setspecific (hymalloc_key, (void *) 1) != 0)
+    hymalloc_thread_exit (NULL);
+  __set_errno (err);
+  return hymalloc_thread_state == HYMALLOC_THREAD_READY;
 }
 
-/* Each entry point checks one thread-local flag, which is set once the
-   library is set up and the thread is registered.  */
-#define HYMALLOC_ENTRY()						      \
+static inline bool
+hymalloc_thread_enter (void)
+{
+  if (__glibc_unlikely (hymalloc_thread_state != HYMALLOC_THREAD_READY))
+    return hymalloc_thread_setup ();
+  return true;
+}
+
+/* When no thread destructor is pending, release any arena acquired by
+   this allocation before returning the result to the caller.  */
+#define HYMALLOC_RETURN_ALLOCATION(call)				      \
   do {									      \
-    if (__glibc_unlikely (!hymalloc_thread_ready))			      \
-      hymalloc_thread_setup ();						      \
+    if (__glibc_unlikely (!hymalloc_thread_enter ()))		      \
+      {									      \
+	__auto_type result = (call);					      \
+	hymalloc_release_thread_arena ();				      \
+	return result;							      \
+      }								      \
+    return (call);							      \
   } while (0)
 
 /* The public functions.  */
@@ -416,29 +453,26 @@ hymalloc_thread_setup (void)
 HYMALLOC_EXPORT void *
 malloc (size_t bytes)
 {
-  HYMALLOC_ENTRY ();
-  return hymalloc_glibc_malloc (bytes);
+  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_malloc (bytes));
 }
 
 HYMALLOC_EXPORT void
 free (void *mem)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   hymalloc_glibc_free (mem);
 }
 
 HYMALLOC_EXPORT void *
 calloc (size_t n, size_t elem_size)
 {
-  HYMALLOC_ENTRY ();
-  return hymalloc_glibc_calloc (n, elem_size);
+  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_calloc (n, elem_size));
 }
 
 HYMALLOC_EXPORT void *
 realloc (void *oldmem, size_t bytes)
 {
-  HYMALLOC_ENTRY ();
-  return hymalloc_glibc_realloc (oldmem, bytes);
+  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_realloc (oldmem, bytes));
 }
 
 HYMALLOC_EXPORT void *
@@ -456,98 +490,94 @@ reallocarray (void *oldmem, size_t nmemb, size_t elem_size)
 HYMALLOC_EXPORT void *
 memalign (size_t alignment, size_t bytes)
 {
-  HYMALLOC_ENTRY ();
-  return hymalloc_glibc_memalign (alignment, bytes);
+  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_memalign (alignment, bytes));
 }
 
 HYMALLOC_EXPORT int
 posix_memalign (void **memptr, size_t alignment, size_t size)
 {
-  HYMALLOC_ENTRY ();
-  return hymalloc_glibc_posix_memalign (memptr, alignment, size);
+  HYMALLOC_RETURN_ALLOCATION (
+    hymalloc_glibc_posix_memalign (memptr, alignment, size));
 }
 
 HYMALLOC_EXPORT void *
 aligned_alloc (size_t alignment, size_t bytes)
 {
-  HYMALLOC_ENTRY ();
-  return hymalloc_glibc_aligned_alloc (alignment, bytes);
+  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_aligned_alloc (alignment, bytes));
 }
 
 HYMALLOC_EXPORT void *
 valloc (size_t bytes)
 {
-  HYMALLOC_ENTRY ();
-  return hymalloc_glibc_valloc (bytes);
+  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_valloc (bytes));
 }
 
 HYMALLOC_EXPORT void *
 pvalloc (size_t bytes)
 {
-  HYMALLOC_ENTRY ();
-  return hymalloc_glibc_pvalloc (bytes);
+  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_pvalloc (bytes));
 }
 
 HYMALLOC_EXPORT void
 free_sized (void *mem, size_t size)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   hymalloc_glibc_free_sized (mem, size);
 }
 
 HYMALLOC_EXPORT void
 free_aligned_sized (void *mem, size_t alignment, size_t size)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   hymalloc_glibc_free_aligned_sized (mem, alignment, size);
 }
 
 HYMALLOC_EXPORT size_t
 malloc_usable_size (void *mem)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   return __malloc_usable_size (mem);
 }
 
 HYMALLOC_EXPORT int
 malloc_trim (size_t pad)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   return __malloc_trim (pad);
 }
 
 HYMALLOC_EXPORT int
 mallopt (int param, int value)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   return __libc_mallopt (param, value);
 }
 
 HYMALLOC_EXPORT struct mallinfo
 mallinfo (void)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   return __libc_mallinfo ();
 }
 
 HYMALLOC_EXPORT struct mallinfo2
 mallinfo2 (void)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   return __libc_mallinfo2 ();
 }
 
 HYMALLOC_EXPORT void
 malloc_stats (void)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   __malloc_stats ();
 }
 
 HYMALLOC_EXPORT int
 malloc_info (int options, FILE *fp)
 {
-  HYMALLOC_ENTRY ();
+  hymalloc_thread_enter ();
   return __malloc_info (options, fp);
 }
 

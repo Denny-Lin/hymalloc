@@ -113,10 +113,19 @@ resident_pct (void)
       if (end <= first)
         continue;
       size_t n = (end - first) / pagesize;
-      if (mincore ((void *) first, end - first, vec) != 0)
-        continue;
-      for (size_t j = 0; j < n; j++)
-        resident += vec[j] & 1;
+      if (mincore ((void *) first, end - first, vec) == 0)
+        for (size_t j = 0; j < n; j++)
+          resident += vec[j] & 1;
+      else
+        /* Part of the block is no longer mapped, which an allocator does
+           when it returns memory with munmap.  Look at each page; one
+           that is not mapped is not resident.  */
+        for (size_t j = 0; j < n; j++)
+          {
+            unsigned char v;
+            if (mincore ((void *) (first + j * pagesize), pagesize, &v) == 0)
+              resident += v & 1;
+          }
       total += n;
     }
   return total ? 100.0 * resident / total : 100.0;

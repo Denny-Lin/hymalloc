@@ -42,8 +42,8 @@ TESTS = $(patsubst tests/%.c,build/%,$(wildcard tests/tst-*.c))
 
 all: libhymalloc.so
 
-libhymalloc.so: $(SOURCES)
-	$(CC) $(CFLAGS) $(HYMALLOC_CFLAGS) -shared -Wl,-z,defs \
+libhymalloc.so: Makefile $(SOURCES)
+	$(CC) $(CFLAGS) $(HYMALLOC_CFLAGS) -pthread -shared -Wl,-z,defs \
 		-Wl,-soname,$(SONAME) -Wl,-e,hymalloc_main -Wl,-z,initfirst \
 		-o $@ \
 		src/hymalloc.c $(LDFLAGS)

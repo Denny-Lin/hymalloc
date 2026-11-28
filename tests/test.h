@@ -8,6 +8,7 @@
 #define _GNU_SOURCE 1
 #include <dlfcn.h>
 #include <errno.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,21 @@ xmalloc (size_t n)
   if (p == NULL)
     FAIL ("malloc (%zu) failed", n);
   return p;
+}
+
+static inline int
+count_arenas (void)
+{
+  FILE *f = tmpfile ();
+  CHECK (f != NULL && malloc_info (0, f) == 0);
+  rewind (f);
+  char line[256];
+  int n = 0;
+  while (fgets (line, sizeof line, f) != NULL)
+    if (strstr (line, "<heap nr=") != NULL)
+      n++;
+  fclose (f);
+  return n;
 }
 
 /* Return P as a pointer that the compiler does not track, to look at

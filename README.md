@@ -2,6 +2,34 @@
 
 The malloc of glibc, giving idle memory back to the system.
 
+## Performance at a glance
+
+**With a 5% budget, hymalloc held 87% less memory than glibc after a
+peak, at the same speed in the mimalloc-bench tests.** Of these 11
+comparisons, it wins 6, ties 1 and loses 4:
+
+| Compared with | Test | Metric | hymalloc, 5% | Other | Result |
+| --- | --- | --- | ---: | ---: | :---: |
+| glibc 2.44 | After a peak | RSS at the end | 132 MB | 1021 MB | ✅ 87% less |
+| glibc 2.44 | After a peak | RSS while working | 231 MB | 1021 MB | ✅ 77% less |
+| glibc 2.44 | Idle for 1.5 s | Freed memory still resident | 5% | 100% | ✅ 95% less |
+| glibc 2.44 | mimalloc-bench, 15 tests | Time | 1.006 | 1.000 | ➖ same |
+| glibc 2.44 | After a peak | Time | 1.036 | 1.000 | ❌ 3.6% slower |
+| 2026 RFC | After a peak | Operations per second | 1172k | 429k | ✅ 2.7× faster |
+| 2026 RFC | mimalloc-bench, 15 tests | Time | 1.006 | 1.177 | ✅ 15% faster |
+| 2026 RFC | After a peak | RSS while working | 231 MB | 139 MB | ❌ 66% more |
+| 2026 RFC | RFC's reproducer, all freed | RSS | 323 MB | 18 MB | ❌ 18× more |
+| mimalloc 3.7 | After a peak | RSS while working | 252 MB | 1055 MB | ✅ 76% less |
+| mimalloc 3.7 | After a peak | Operations per second | 1069k | 1112k | ❌ 3.9% slower |
+
+Medians of three runs on Apple M5, Docker Linux VM (aarch64), with
+the same malloc built into glibc 2.44 on an idle machine; the library
+gives the same results within noise. mimalloc was measured
+separately, interleaved with glibc. The losses come from waiting before
+release: memory that may be used again is kept for a while, and
+nothing is released after the last large `free`. The tests are
+described under [Comparison](#comparison).
+
 glibc returns freed memory to the system only from the top of a heap.
 Memory freed below the top stays resident until the program calls
 `malloc_trim`, so a program that once reached a peak keeps that memory.
@@ -29,26 +57,38 @@ the library, and `./libhymalloc.so` prints its version.
 `make check` runs the tests. `make install` installs the library in
 `/usr/local/lib`.
 
-hymalloc needs Linux and glibc 2.32 or later. The tests pass on
+hymalloc needs Linux and glibc 2.34 or later. The tests pass on
 x86_64 with Ubuntu 24.04, and on aarch64 with Ubuntu 24.04, Ubuntu
 22.04 and Debian 12.
 
-## Results
+## Comparison
 
-`bench/peak-then-steady.c` reaches 1 GB, frees most of it, and keeps
-working with 64 MB; it does this three times. Apple M5, Docker Linux VM
-(aarch64), median of three runs:
+Apple M5, Docker Linux VM (aarch64). Each row compares runs made
+together, against the malloc of glibc in the same run.
 
-| Run | RSS, steady | RSS at the end | Page faults |
-| --- | ---: | ---: | ---: |
-| malloc of the C library | 1021 MB | 1021 MB | 0.25 M |
-| hymalloc, off | 1022 MB | 1022 MB | 0.25 M |
-| hymalloc, 1% | 710 MB | 164 MB | 0.71 M |
-| hymalloc, 5% | 244 MB | 133 MB | 0.87 M |
+| | glibc 2.44 | hymalloc, off | hymalloc, 1% | hymalloc, 5% | glibc with the 2026 RFC | mimalloc 3.7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Time, mimalloc-bench (15 tests, geometric mean) | 1.00 | 1.01 | 1.01 | 1.01 | 1.18 | not run |
+| Peak RSS, mimalloc-bench (geometric mean) | 1.00 | 1.00 | 0.98 | 0.98 | 0.90 | not run |
+| Time, after a peak | 1.00 | 1.00 | 1.01 | 1.04 | 2.83 | 0.96 |
+| RSS while working, after a peak | 1021 MB | 1021 MB | 627 MB | 231 MB | 139 MB | 1055 MB |
+| RSS at the end, after a peak | 1021 MB | 1021 MB | 134 MB | 132 MB | 138 MB | 962 MB |
+| Freed memory still resident while idle | 100% | 100% | 23% | 5% | not run | 100% |
+| Drop-in for glibc: `mallopt`, `malloc_trim`, `GLIBC_TUNABLES` | yes | yes | yes | yes | yes | no |
 
-On an idle machine, with the same code built into glibc, this test ran
-about 1% slower with a 1% budget and 3.5% slower with 5%. The tests of
-mimalloc-bench showed no difference beyond noise.
+- **After a peak** is `bench/peak-then-steady.c`: the program reaches
+  1 GB, frees most of it, and keeps working with 64 MB.
+- **Idle** is `bench/learning-phases.c`: 30 MB is freed and allocated
+  again 1.5 s later.
+- **The 2026 RFC** is "malloc: madvise interior free chunks above a
+  threshold", posted to libc-alpha and not merged; it releases large
+  free chunks as soon as they are freed.
+- **mimalloc** was run with its default settings; with any delay before
+  release it keeps the memory, and with no delay it runs at half speed
+  after a peak.
+- Times on an idle machine, three runs; runs differ by up to 2%.
+  mimalloc was measured on another day, three runs interleaved with
+  glibc.
 
 ## How it works
 

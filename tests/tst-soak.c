@@ -276,21 +276,6 @@ child_work (uint64_t seed)
   _exit (0);
 }
 
-static int
-count_arenas (void)
-{
-  FILE *f = tmpfile ();
-  CHECK (f != NULL && malloc_info (0, f) == 0);
-  rewind (f);
-  char line[256];
-  int n = 0;
-  while (fgets (line, sizeof line, f) != NULL)
-    if (strstr (line, "<heap nr=") != NULL)
-      n++;
-  fclose (f);
-  return n;
-}
-
 int
 main (void)
 {

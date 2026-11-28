@@ -17,7 +17,7 @@
    program prints one line:
 
      label,total_s,steady_ops_per_s,steady_rss_mb,end_rss_mb,max_rss_mb,
-       minflt
+       minflt,p99_us,p999_us
 
    where end_rss_mb is the mean over the cycles of the resident set size
    at the end of the steady phase and minflt the number of minor page
@@ -34,7 +34,13 @@
    and at the end of each steady phase.
 
    With -t N, the main loop calls malloc_trim (0) every N ms, which is
-   what a program can do today to get the same memory back.  */
+   what a program can do today to get the same memory back.  With -o,
+   it calls malloc_trim (0) once after each peak instead.
+
+   The latency of one free and malloc pair in every 64 of the steady
+   phase is recorded, including the page faults of touching the new
+   object; p99_us and p999_us at the end of the line are its 99th and
+   99.9th percentiles in microseconds over all cycles.  */
 
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -59,6 +65,43 @@ static atomic_bool in_steady;
 static atomic_ulong steady_rss_sum;
 static atomic_ulong steady_rss_samples;
 static atomic_ulong max_rss;
+
+/* Latency histogram: 10 ns buckets up to 1 ms, then one bucket.  It is
+   static, so that it neither calls malloc nor grows during the run.  */
+#define LAT_BUCKETS 100000
+static unsigned int lat_hist[LAT_BUCKETS + 1];
+static unsigned long lat_count;
+
+static long
+now_ns (void)
+{
+  struct timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000000000L + ts.tv_nsec;
+}
+
+static void
+lat_add (long ns)
+{
+  long b = ns / 10;
+  lat_hist[b < LAT_BUCKETS ? b : LAT_BUCKETS]++;
+  lat_count++;
+}
+
+/* Return the latency in microseconds below which a share Q of the
+   samples falls.  */
+static double
+lat_quantile (double q)
+{
+  unsigned long want = (unsigned long) (q * lat_count), seen = 0;
+  for (long b = 0; b <= LAT_BUCKETS; b++)
+    {
+      seen += lat_hist[b];
+      if (seen > want)
+        return b * 10 / 1000.0;
+    }
+  return LAT_BUCKETS * 10 / 1000.0;
+}
 
 static double
 now (void)
@@ -179,10 +222,12 @@ main (int argc, char **argv)
   bool info = false;
   int opt;
 
-  while ((opt = getopt (argc, argv, "p:w:s:c:t:r:l:i")) != -1)
+  bool trim_once = false;
+  while ((opt = getopt (argc, argv, "p:w:s:c:t:r:l:io")) != -1)
     switch (opt)
       {
       case 'i': info = true; break;
+      case 'o': trim_once = true; break;
       case 'p': peak_mb = strtoul (optarg, NULL, 0); break;
       case 'w': working_mb = strtoul (optarg, NULL, 0); break;
       case 's': steady_s = strtod (optarg, NULL); break;
@@ -193,7 +238,7 @@ main (int argc, char **argv)
       default:
         fprintf (stderr, "usage: %s [-p peak_mb] [-w working_mb] "
                  "[-s steady_s] [-c cycles] [-t trim_ms] [-r seed] "
-                 "[-l label] [-i]\n", argv[0]);
+                 "[-l label] [-i] [-o]\n", argv[0]);
         return 2;
       }
 
@@ -240,6 +285,8 @@ main (int argc, char **argv)
           pins[npins++] = peak[i];
         else
           free (peak[i]);
+      if (trim_once)
+        malloc_trim (0);
       double peak_time = now () - peak_start;
       long peak_faults = minor_faults () - peak_faults0;
 
@@ -259,8 +306,11 @@ main (int argc, char **argv)
           for (int k = 0; k < 64; k++)
             {
               size_t i = rand_r (&seed) % nwork;
+              long l0 = k == 0 ? now_ns () : 0;
               free (work[i]);
               work[i] = xmalloc_touch (random_size (&seed));
+              if (k == 0)
+                lat_add (now_ns () - l0);
             }
           steady_ops += 64;
           if (trim_ms > 0 && (t - last_trim) * 1000 >= trim_ms)
@@ -296,10 +346,11 @@ main (int argc, char **argv)
   double steady_rss = (samples
                        ? (double) atomic_load (&steady_rss_sum) / samples
                        : 0);
-  printf ("%s,%.3f,%.0f,%.1f,%.1f,%.1f,%ld\n", label, total,
+  printf ("%s,%.3f,%.0f,%.1f,%.1f,%.1f,%ld,%.2f,%.2f\n", label, total,
           steady_ops / steady_time, steady_rss / (1 << 20),
           end_rss_sum / cycles / (1 << 20),
           (double) atomic_load (&max_rss) / (1 << 20),
-          minor_faults () - faults_start);
+          minor_faults () - faults_start, lat_quantile (0.99),
+          lat_quantile (0.999));
   return 0;
 }
