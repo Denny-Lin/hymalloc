@@ -1,3 +1,9 @@
+/* Changed after glibc-2.44:
+   2026-11-26 Hungyu Lin <dennylin0707@gmail.com>: malloc: Factor out page release from mtrim
+   2026-11-26 Hungyu Lin <dennylin0707@gmail.com>: malloc: Let release_free_pages report a failed madvise
+   2026-11-28 Hungyu Lin <dennylin0707@gmail.com>: malloc: Release idle free pages automatically
+   See SOURCE in the top directory of these files.  */
+
 /* Malloc implementation for multiple threads without lock contention.
    Copyright (C) 1996-2026 Free Software Foundation, Inc.
    Copyright The GNU Toolchain Authors.

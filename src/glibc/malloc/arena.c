@@ -1,3 +1,7 @@
+/* Changed after glibc-2.44:
+   2026-11-28 Hungyu Lin <dennylin0707@gmail.com>: malloc: Release idle free pages automatically
+   See SOURCE in the top directory of these files.  */
+
 /* Malloc implementation for multiple threads without lock contention.
    Copyright (C) 2001-2026 Free Software Foundation, Inc.
    This file is part of the GNU C Library.

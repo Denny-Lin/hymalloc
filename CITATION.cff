@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use hymalloc in your work, please cite it as below."
+title: "hymalloc: the malloc of glibc with learned release of idle memory"
+type: software
+authors:
+  - given-names: Hungyu
+    family-names: Lin
+    email: dennylin0707@gmail.com
+version: 0.1.0
+license: LGPL-2.1-or-later
+repository-code: "https://github.com/Denny-Lin/hymalloc"
+keywords:
+  - malloc
+  - glibc
+  - memory allocator
+  - memory release

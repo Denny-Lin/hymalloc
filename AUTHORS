@@ -1,0 +1,7 @@
+hymalloc is written by
+
+  Hungyu Lin <dennylin0707@gmail.com>
+
+The malloc in src/glibc comes from the GNU C Library.  It was written by
+Doug Lea and adapted to threads by Wolfram Gloger, and has since been
+changed by many contributors to glibc; see the notices in its files.

@@ -1,5 +1,6 @@
 /* Settings for building the malloc of the GNU C Library as a library
    of its own.  This file is included before any other.
+   Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
    SPDX-License-Identifier: LGPL-2.1-or-later  */
 
 #ifndef _HYMALLOC_PRELUDE_H
@@ -8,6 +9,7 @@
 #define _GNU_SOURCE 1
 #include <features.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <stddef.h>
 
 /* Build malloc.c as it is built for libc.  */

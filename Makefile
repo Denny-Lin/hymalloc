@@ -1,12 +1,23 @@
+# Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
 # SPDX-License-Identifier: LGPL-2.1-or-later
 #
 # make            build libhymalloc.so
 # make check      run the tests against it
+# make install    install it in $(PREFIX)/lib
 # make clean
 
 CC ?= gcc
 CFLAGS ?= -O2 -g
 PREFIX ?= /usr/local
+LIBDIR ?= $(PREFIX)/lib
+
+VERSION := $(shell sed -n 's/^\#define HYMALLOC_VERSION "\(.*\)"$$/\1/p' src/version.h)
+SONAME = libhymalloc.so.$(firstword $(subst ., ,$(VERSION)))
+
+# The program interpreter of /bin/sh, so that running the library as a
+# program prints who made it.
+INTERP := $(shell readelf -l /bin/sh 2>/dev/null \
+	| sed -n 's/.*interpreter: \([^]]*\)\]/\1/p')
 
 # As glibc builds malloc.c: thread-local variables in the initial-exec
 # model, calls inside the library not through the PLT, no stack
@@ -19,8 +30,12 @@ HYMALLOC_CFLAGS = -fPIC -std=gnu11 -fgnu89-inline -fvisibility=hidden \
 	-Isrc/glibc/malloc -Isrc/glibc/include \
 	-Isrc/glibc/sysdeps/unix/sysv/linux -Isrc/glibc/sysdeps/nptl \
 	-Isrc/glibc/sysdeps/generic
+ifneq ($(INTERP),)
+HYMALLOC_CFLAGS += -DHYMALLOC_INTERP='"$(INTERP)"'
+endif
 
-SOURCES = src/hymalloc.c $(wildcard src/compat/*.h src/compat/elf/*.h) \
+SOURCES = src/hymalloc.c src/version.h \
+	$(wildcard src/compat/*.h src/compat/elf/*.h) \
 	$(shell find src/glibc -type f)
 
 TESTS = $(patsubst tests/%.c,build/%,$(wildcard tests/tst-*.c))
@@ -28,7 +43,8 @@ TESTS = $(patsubst tests/%.c,build/%,$(wildcard tests/tst-*.c))
 all: libhymalloc.so
 
 libhymalloc.so: $(SOURCES)
-	$(CC) $(CFLAGS) $(HYMALLOC_CFLAGS) -shared -Wl,-z,defs -o $@ \
+	$(CC) $(CFLAGS) $(HYMALLOC_CFLAGS) -shared -Wl,-z,defs \
+		-Wl,-soname,$(SONAME) -Wl,-e,hymalloc_main -o $@ \
 		src/hymalloc.c $(LDFLAGS)
 
 build/%: tests/%.c tests/test.h
@@ -39,7 +55,9 @@ check: libhymalloc.so $(TESTS)
 	@sh tests/run.sh $(abspath libhymalloc.so) $(TESTS)
 
 install: libhymalloc.so
-	install -D -m 755 libhymalloc.so $(DESTDIR)$(PREFIX)/lib/libhymalloc.so
+	install -D -m 755 libhymalloc.so $(DESTDIR)$(LIBDIR)/libhymalloc.so.$(VERSION)
+	ln -sf libhymalloc.so.$(VERSION) $(DESTDIR)$(LIBDIR)/$(SONAME)
+	ln -sf $(SONAME) $(DESTDIR)$(LIBDIR)/libhymalloc.so
 
 clean:
 	rm -rf libhymalloc.so build

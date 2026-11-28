@@ -1,123 +1,93 @@
 # hymalloc
 
-Learned release of idle free memory for glibc malloc.
+The malloc of glibc, giving idle memory back to the system.
 
-glibc returns memory to the system only from the top of a heap. Free
-memory below the top stays resident until the program calls
-`malloc_trim`, so a program that once reached a peak can keep that
-memory for the rest of its life.
+glibc returns freed memory to the system only from the top of a heap.
+Memory freed below the top stays resident until the program calls
+`malloc_trim`, so a program that once reached a peak keeps that memory.
+hymalloc releases free pages that stay unused. Each arena learns how
+long to wait, so that releasing pages and faulting them back in takes
+no more than the share of the run time that you allow.
 
-hymalloc adds one tunable to glibc, `glibc.malloc.trim_overhead`. With
-it, each arena releases free pages that have stayed unused for a while.
-The arena learns how long its free memory usually stays unused before
-it is allocated again, and picks the shortest delay that keeps the
-extra time within the budget you set.
+hymalloc is the malloc of glibc 2.44 with this one change, built as a
+library of its own. It is off by default, and then works as the malloc
+of glibc.
 
-```sh
-# Allow about 1% of extra time for releasing memory.
-GLIBC_TUNABLES=glibc.malloc.trim_overhead=10 ./program
-```
-
-The default is 0, which leaves glibc unchanged.
-
-## Status
-
-Experimental. The patches apply to glibc 2.44 and are meant to be
-proposed upstream.
-
-| Patch | Change |
-| --- | --- |
-| 0001 | Factor out page release from `mtrim`, no functional change |
-| 0002 | Let the page release helper report a failed `madvise`, no functional change |
-| 0003 | Release idle free pages, with the tunable, manual and tests |
-
-## Build
+## Use
 
 ```sh
-docker build --build-arg BASE=ubuntu:24.04 -t hymalloc-build docker
-scripts/prepare-glibc.sh ../glibc
-docker volume create glibc-build
-scripts/glibc-build.sh ../glibc glibc-build
-scripts/glibc-build.sh ../glibc glibc-build subdirs=malloc check
+make
+LD_PRELOAD=$PWD/libhymalloc.so GLIBC_TUNABLES=glibc.malloc.trim_overhead=10 ./program
 ```
 
-To run a program against the new glibc, start it through the dynamic
-linker of the build tree, as `scripts/bench.sh` does:
+`glibc.malloc.trim_overhead` is the share of the run time allowed for
+releasing memory, in tenths of a percent: 10 is 1%, 50 is 5%. The
+other `glibc.malloc` tunables and the `MALLOC_*` variables work as in
+glibc. `HYMALLOC_VERBOSE=1` prints one line when a program starts with
+the library, and `./libhymalloc.so` prints its version.
 
-```sh
-/build/elf/ld.so --library-path /build:/build/elf:/build/nptl ./program
-```
+`make check` runs the tests. `make install` installs the library in
+`/usr/local/lib`.
 
-`testrun.sh` in the build tree only works for programs linked against
-the build tree; other programs keep using the system glibc.
+hymalloc needs Linux and glibc 2.32 or later. It is tested on aarch64
+with Ubuntu 24.04.
+
+## Results
+
+`bench/peak-then-steady.c` reaches 1 GB, frees most of it, and keeps
+working with 64 MB; it does this three times. Apple M5, Docker Linux VM
+(aarch64), median of three runs:
+
+| Run | RSS, steady | RSS at the end | Page faults |
+| --- | ---: | ---: | ---: |
+| malloc of the C library | 1021 MB | 1021 MB | 0.25 M |
+| hymalloc, off | 1022 MB | 1022 MB | 0.25 M |
+| hymalloc, 1% | 710 MB | 164 MB | 0.71 M |
+| hymalloc, 5% | 244 MB | 133 MB | 0.87 M |
+
+On an idle machine, with the same code built into glibc, this test ran
+about 1% slower with a 1% budget and 3.5% slower with 5%. The tests of
+mimalloc-bench showed no difference beyond noise.
 
 ## How it works
 
 - A free chunk of 64 KiB or more records when it became free.
-- When such memory is allocated again, the arena counts the pages and
-  how long they had been free, in a histogram with power-of-two
-  buckets from 1 ms to about 4 s.
-- Once a second, the arena picks the shortest delay whose estimated
-  cost fits the budget: time spent releasing pages plus page faults on
-  reused memory. Older seconds count half as much as newer ones. The
-  fault cost is measured, not assumed. If the measured cost of the last
-  second was over budget, the delay doubles.
+- When such memory is allocated again, the arena counts its pages and
+  how long they had been free.
+- Once a second, the arena picks the shortest delay whose cost fits the
+  budget: time spent releasing pages, plus page faults on memory that
+  is used again. The cost of a page fault is measured, not assumed.
 - When a large chunk is freed, chunks that have been free for longer
-  than the delay have their whole pages released with
-  `MADV_DONTNEED`, as `malloc_trim` does.
-
-## Results
-
-Apple M5, Docker Linux VM (aarch64, 10 CPUs, 8 GB), glibc 2.44. Raw
-data and test logs are in `results/2026-11-26/`.
-
-`make check` in `malloc` passes with the feature off, with
-`trim_overhead=1000` set for every test, and with `MALLOC_DEBUG=1`.
-
-**Learning.** `bench/learning-phases.c` frees 30 MB and allocates it
-again after 20 ms, then after 1.5 s, then after 20 ms again.
-
-| Run | RSS, fast | RSS, slow | Realloc time, fast |
-| --- | ---: | ---: | ---: |
-| upstream | 31.5 MB | 31.5 MB | 3.1 ms |
-| budget 1% | 31.5 MB | 13.7 MB | 3.2 ms |
-| budget 5% | 31.0 MB | 2.5 MB | 3.3 ms |
-| `malloc_trim` every 10 ms | 2.5 MB | 2.5 MB | 8.2 ms |
-| `malloc_trim` every 1 s | 30.9 MB | 2.5 MB | 3.2 ms |
-
-The arena keeps memory that comes back after 20 ms and releases memory
-that stays unused. With 5%, the delay before release falls from 729 ms
-in the first slow cycle to about 50 ms.
-
-**After a peak.** `bench/peak-then-steady.c` reaches 1 GB, frees most
-of it, and keeps working with 64 MB. Mean of three rounds.
-
-| Run | RSS, steady | Ops/s, steady |
-| --- | ---: | ---: |
-| upstream | 1021 MB | 585k |
-| patched, off | 1020 MB | 588k |
-| budget 1% | 815 MB | 578k |
-| budget 5% | 393 MB | 547k |
-| `malloc_trim` every 100 ms | 155 MB | 558k |
-| `malloc_trim` every 1 s | 317 MB | 582k |
-
-Here a fixed `malloc_trim` every second does better than the learned
-delay, and the 5% run costs more than its budget. The cause is not
-measured yet.
+  than the delay have their whole pages released with `MADV_DONTNEED`,
+  as `malloc_trim` does.
 
 ## Limits
 
 - Memory is released inside `free`. A program that stops freeing
   memory keeps it until its next large `free` or `malloc_trim`.
-- The budget is per arena and covers releasing pages and the page
-  faults on them. It does not cover the time `free` and `malloc` spend
-  recording when large chunks became free, nor costs to other threads
-  such as TLB flushes, so a program can slow down by more than the
-  budget.
-- With `glibc.malloc.hugetlb=2` the feature is off.
-- Like `malloc_trim`, pages are released at the base page size, which
-  splits transparent huge pages that are only partly free.
+- The budget is per arena. It does not cover recording when chunks
+  became free, nor costs to other threads, such as TLB flushes.
+- Allocation itself is as fast as in glibc; hymalloc does not make it
+  faster.
+- Preload the library or link with it; it cannot be loaded with
+  `dlopen`.
+
+## Author
+
+Hungyu Lin, <dennylin0707@gmail.com>. Questions and bug reports are
+welcome in the issues of this repository or by email.
+
+## Files
+
+- `src/glibc`: the malloc of glibc 2.44 with the patches of the `glibc`
+  branch, copied by `scripts/sync-glibc.sh`.
+- `src/compat`, `src/hymalloc.c`: what these files need from the rest
+  of glibc, and the setup that glibc does outside malloc.
+- `tests`, `bench`, `scripts/bench.sh`: tests and benchmarks.
+
+The `glibc` branch holds the same change as patches for glibc 2.44.
 
 ## License
 
-LGPL-2.1-or-later, the same as glibc.
+LGPL-2.1-or-later, the same as glibc. See `AUTHORS` for who wrote the
+malloc of glibc.

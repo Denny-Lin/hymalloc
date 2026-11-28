@@ -1,5 +1,6 @@
 /* The glibc.malloc tunables, read from GLIBC_TUNABLES and the MALLOC_*
    environment variables when the library is set up.
+   Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
    SPDX-License-Identifier: LGPL-2.1-or-later  */
 
 #ifndef _HYMALLOC_DL_TUNABLES_H

@@ -1,6 +1,7 @@
 /* A block that madvise could only partly release, because one of its
    pages was locked, is released once the page is unlocked, as
    tst-malloc-trim-overhead-mlock of the glibc branch.
+   Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
    SPDX-License-Identifier: LGPL-2.1-or-later  */
 
 #include "test.h"

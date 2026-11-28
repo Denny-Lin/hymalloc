@@ -2,9 +2,11 @@
    free pages, built as a library of its own.  Preload it, or link
    with it, to replace the malloc of the C library.
 
-   The malloc sources in glibc/ are copied unchanged from the glibc
-   branch, see scripts/sync-glibc.sh; compat/ provides what they take
-   from the rest of glibc.  This file sets up malloc, which glibc does
+   Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
+
+   The malloc sources in glibc/ are copied from the glibc branch by
+   scripts/sync-glibc.sh; compat/ provides what they take from the rest
+   of glibc.  This file sets up malloc, which glibc does
    at startup, frees the cache and arena of each thread when it exits,
    which glibc does in its thread exit, and locks malloc across fork,
    which glibc does in fork.
@@ -32,25 +34,94 @@
 #include <string.h>
 #include <sys/auxv.h>
 
+#include "version.h"
+
 #define HYMALLOC_EXPORT __attribute__ ((visibility ("default")))
 
 size_t hymalloc_dl_pagesize;
 int hymalloc_secure;
 
+/* Who made the library and how to reach them.  It is printed when the
+   library is run as a program, and kept in the file, so that strings(1)
+   finds it.  */
+static const char hymalloc_banner[] __attribute__ ((used)) =
+  "hymalloc " HYMALLOC_VERSION ", the malloc of the GNU C Library with"
+  " the release of idle free pages.\n"
+  "Copyright (C) 2026 " HYMALLOC_AUTHOR " <" HYMALLOC_EMAIL ">.\n"
+  "Based on the malloc of glibc 2.44,"
+  " Copyright (C) 1996-2026 Free Software Foundation, Inc.\n"
+  "This is free software under the GNU LGPL, version 2.1 or later;"
+  " see the source for copying conditions.\n"
+  "There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A"
+  " PARTICULAR PURPOSE.\n"
+  "\n"
+  "Use it in place of the malloc of the C library:\n"
+  "  LD_PRELOAD=/path/to/libhymalloc.so"
+  " GLIBC_TUNABLES=glibc.malloc.trim_overhead=10 program\n"
+  "trim_overhead is the time allowed for releasing idle memory, in tenths"
+  " of a percent; 0, the default, turns it off.\n"
+  "\n"
+  "Home page: <" HYMALLOC_URL ">\n"
+  "Questions and bug reports: <" HYMALLOC_URL "/issues>"
+  " or " HYMALLOC_EMAIL "\n";
+
+static void
+hymalloc_write (const char *s)
+{
+  size_t n = strlen (s);
+  while (n > 0)
+    {
+      ssize_t w = write (STDERR_FILENO, s, n);
+      if (w <= 0)
+	break;
+      s += w;
+      n -= w;
+    }
+}
+
 void
 hymalloc_fatal (const char *message)
 {
-  size_t n = strlen (message);
+  hymalloc_write ("hymalloc: ");
+  hymalloc_write (message);
+  hymalloc_write ("\n");
+  abort ();
+}
+
+/* Run as a program, as glibc does with libc.so.6, the library prints
+   the banner.  The program interpreter comes from the Makefile, which
+   takes the one of /bin/sh.  */
+#ifndef HYMALLOC_INTERP
+# if defined __aarch64__
+#  define HYMALLOC_INTERP "/lib/ld-linux-aarch64.so.1"
+# elif defined __x86_64__
+#  define HYMALLOC_INTERP "/lib64/ld-linux-x86-64.so.2"
+# endif
+#endif
+#ifdef HYMALLOC_INTERP
+const char hymalloc_interp[] __attribute__ ((section (".interp"), used))
+  = HYMALLOC_INTERP;
+#endif
+
+/* The entry point when the library is run as a program.  It is entered
+   with the stack as the kernel sets it up, not as a function call.  */
+#if defined __i386__ || defined __x86_64__
+__attribute__ ((force_align_arg_pointer))
+#endif
+void __attribute__ ((noreturn, used))
+hymalloc_main (void)
+{
+  size_t n = strlen (hymalloc_banner);
+  const char *s = hymalloc_banner;
   while (n > 0)
     {
-      ssize_t w = write (STDERR_FILENO, message, n);
+      ssize_t w = write (STDOUT_FILENO, s, n);
       if (w <= 0)
 	break;
-      message += w;
+      s += w;
       n -= w;
     }
-  write (STDERR_FILENO, "\n", 1);
-  abort ();
+  _exit (0);
 }
 
 /* Tunables.  */
@@ -242,7 +313,7 @@ hymalloc_setup (void)
   hymalloc_tunables_init ();
   __ptmalloc_init ();
   if (pthread_key_create (&hymalloc_key, hymalloc_thread_exit) != 0)
-    hymalloc_fatal ("hymalloc: cannot create the thread key");
+    hymalloc_fatal ("cannot create the thread key");
   __atomic_store_n (&hymalloc_state, 2, __ATOMIC_RELEASE);
 
   /* pthread_atfork calls malloc, so it comes once malloc works.  The
@@ -250,7 +321,19 @@ hymalloc_setup (void)
      after it, so that the others can call malloc.  */
   if (pthread_atfork (__malloc_fork_lock_parent, __malloc_fork_unlock_parent,
 		      __malloc_fork_unlock_child) != 0)
-    hymalloc_fatal ("hymalloc: cannot register the fork handlers");
+    hymalloc_fatal ("cannot register the fork handlers");
+
+  /* With HYMALLOC_VERBOSE set, say that the library is in use.  */
+  const char *verbose = hymalloc_secure ? NULL : getenv ("HYMALLOC_VERBOSE");
+  if (verbose != NULL && *verbose != '\0' && strcmp (verbose, "0") != 0)
+    {
+      char line[256];
+      snprintf (line, sizeof line,
+		"hymalloc " HYMALLOC_VERSION " by " HYMALLOC_AUTHOR " <"
+		HYMALLOC_EMAIL ">, " HYMALLOC_URL ": release budget %d.%d%%\n",
+		mp_.trim_overhead / 10, mp_.trim_overhead % 10);
+      hymalloc_write (line);
+    }
 }
 
 static void __attribute__ ((noinline, cold))

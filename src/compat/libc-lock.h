@@ -1,5 +1,6 @@
 /* The locks of malloc: a lock word that is 0 when free, 1 when held and
    2 when held with waiters, as the low-level locks of glibc.
+   Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
    SPDX-License-Identifier: LGPL-2.1-or-later  */
 
 #ifndef _HYMALLOC_LIBC_LOCK_H
