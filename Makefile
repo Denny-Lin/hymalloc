@@ -44,12 +44,24 @@ all: libhymalloc.so
 
 libhymalloc.so: $(SOURCES)
 	$(CC) $(CFLAGS) $(HYMALLOC_CFLAGS) -shared -Wl,-z,defs \
-		-Wl,-soname,$(SONAME) -Wl,-e,hymalloc_main -o $@ \
+		-Wl,-soname,$(SONAME) -Wl,-e,hymalloc_main -Wl,-z,initfirst \
+		-o $@ \
 		src/hymalloc.c $(LDFLAGS)
 
+# -fno-builtin keeps the compiler from removing calls of malloc and free
+# whose result the test does not use.
 build/%: tests/%.c tests/test.h
 	@mkdir -p build
-	$(CC) -O2 -g -Wall -pthread -o $@ $< $(LDFLAGS)
+	$(CC) -O2 -g -Wall -fno-builtin -pthread -o $@ $< $(LDFLAGS)
+
+# tst-fork-order needs a second library.
+build/libfork-order.so: tests/lib-fork-order.c
+	@mkdir -p build
+	$(CC) -O2 -g -Wall -fno-builtin -fPIC -shared -o $@ $<
+
+build/tst-fork-order: tests/tst-fork-order.c tests/test.h build/libfork-order.so
+	$(CC) -O2 -g -Wall -fno-builtin -pthread -o $@ $< \
+		-Lbuild -lfork-order -Wl,-rpath,'$$ORIGIN' $(LDFLAGS)
 
 check: libhymalloc.so $(TESTS)
 	@sh tests/run.sh $(abspath libhymalloc.so) $(TESTS)

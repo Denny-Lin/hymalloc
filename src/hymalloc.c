@@ -283,6 +283,67 @@ static pthread_key_t hymalloc_key;
 /* Whether the calling thread is registered for hymalloc_thread_exit.  */
 static __thread bool hymalloc_thread_ready attribute_tls_model_ie;
 
+/* Locking malloc across fork.  glibc locks its malloc after all the
+   fork handlers of the program have run, so that they can allocate.
+   Handlers run in the reverse order of their registration, so these are
+   registered as early as possible: when the library is loaded, which
+   with -z initfirst is before the constructors of all other objects.
+   Registered at the first call of malloc instead, they would run before
+   a handler that a constructor had registered earlier, and fork would
+   hang if that handler allocated.  Until malloc is set up, there is
+   nothing to lock.  */
+
+/* Whether the calling thread holds the locks of malloc for fork.  */
+static __thread bool hymalloc_fork_locked attribute_tls_model_ie;
+
+static void
+hymalloc_fork_prepare (void)
+{
+  if (__atomic_load_n (&hymalloc_state, __ATOMIC_ACQUIRE) == 2)
+    {
+      __malloc_fork_lock_parent ();
+      hymalloc_fork_locked = true;
+    }
+}
+
+static void
+hymalloc_fork_parent (void)
+{
+  if (hymalloc_fork_locked)
+    {
+      hymalloc_fork_locked = false;
+      __malloc_fork_unlock_parent ();
+    }
+}
+
+static void
+hymalloc_fork_child (void)
+{
+  if (hymalloc_fork_locked)
+    {
+      hymalloc_fork_locked = false;
+      __malloc_fork_unlock_child ();
+    }
+}
+
+/* Called when the library is loaded, and when malloc is set up in case
+   that comes first.  */
+static void
+hymalloc_register_fork (void)
+{
+  static int registered;
+  if (__atomic_exchange_n (&registered, 1, __ATOMIC_ACQ_REL) == 0
+      && pthread_atfork (hymalloc_fork_prepare, hymalloc_fork_parent,
+			 hymalloc_fork_child) != 0)
+    hymalloc_fatal ("cannot register the fork handlers");
+}
+
+static void __attribute__ ((constructor))
+hymalloc_load (void)
+{
+  hymalloc_register_fork ();
+}
+
 static void
 hymalloc_thread_exit (void *unused)
 {
@@ -316,12 +377,9 @@ hymalloc_setup (void)
     hymalloc_fatal ("cannot create the thread key");
   __atomic_store_n (&hymalloc_state, 2, __ATOMIC_RELEASE);
 
-  /* pthread_atfork calls malloc, so it comes once malloc works.  The
-     handlers that are registered first run last before fork and first
-     after it, so that the others can call malloc.  */
-  if (pthread_atfork (__malloc_fork_lock_parent, __malloc_fork_unlock_parent,
-		      __malloc_fork_unlock_child) != 0)
-    hymalloc_fatal ("cannot register the fork handlers");
+  /* Normally done when the library was loaded.  pthread_atfork can call
+     malloc, so this comes once malloc works.  */
+  hymalloc_register_fork ();
 
   /* With HYMALLOC_VERBOSE set, say that the library is in use.  */
   const char *verbose = hymalloc_secure ? NULL : getenv ("HYMALLOC_VERBOSE");

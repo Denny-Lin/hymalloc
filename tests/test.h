@@ -55,11 +55,15 @@ address_of (void *p)
 }
 
 /* Fail unless malloc is the one of libhymalloc, so that a test never
-   passes on the malloc of the C library by mistake.  */
+   passes on the malloc of the C library by mistake.  With
+   HYMALLOC_TEST_ANY_MALLOC set, any malloc will do, to check a test
+   itself against another malloc.  */
 static inline void
 check_hymalloc (void)
 {
   Dl_info info;
+  if (getenv ("HYMALLOC_TEST_ANY_MALLOC") != NULL)
+    return;
   if (dladdr ((void *) malloc, &info) == 0 || info.dli_fname == NULL
       || strstr (info.dli_fname, "libhymalloc") == NULL)
     FAIL ("malloc does not come from libhymalloc but from %s",
