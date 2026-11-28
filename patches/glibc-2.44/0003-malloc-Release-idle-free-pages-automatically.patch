@@ -1,4 +1,4 @@
-From e040994f6490ee519803707701503fb249833a3c Mon Sep 17 00:00:00 2001
+From ed6ed11ca968f837588a09f9f3a938910b9d747d Mon Sep 17 00:00:00 2001
 From: Hungyu Lin <dennylin0707@gmail.com>
 Date: Sat, 28 Nov 2026 06:02:19 -0800
 Subject: [PATCH 3/3] malloc: Release idle free pages automatically
@@ -41,8 +41,10 @@ a second; the first faults after the program has been idle cost
 several times more than the ones after them, so fewer pages make
 released memory look too expensive.  Until then, it is estimated by
 releasing and touching up to 32 pages of a free chunk, once a second;
-the time this takes counts against the budget, and at most four chunks
-whose pages cannot be released are tried each time.
+the time this takes counts against the budget, at most four chunks
+whose pages cannot be released are tried each time, from either end of
+the bins in turn, and there is no probe while the arena releases
+nothing, so that its cost cannot keep the arena from releasing again.
 
 Each release attempt may only spend the budget for the time since the
 previous one, including the time to look for idle chunks, which also
@@ -96,13 +98,13 @@ Signed-off-by: Hungyu Lin <dennylin0707@gmail.com>
  elf/dl-tunables.list                    |    5 +
  malloc/Makefile                         |   33 +-
  malloc/arena.c                          |   12 +
- malloc/malloc.c                         | 1311 ++++++++++++++++++++++-
+ malloc/malloc.c                         | 1331 ++++++++++++++++++++++-
  malloc/tst-malloc-trim-overhead-mlock.c |  117 ++
  malloc/tst-malloc-trim-overhead.c       |  115 ++
  manual/probes.texi                      |   15 +
  manual/tunables.texi                    |   19 +
  sysdeps/mach/hurd/malloc-machine.h      |    6 +-
- 9 files changed, 1624 insertions(+), 9 deletions(-)
+ 9 files changed, 1644 insertions(+), 9 deletions(-)
  create mode 100644 malloc/tst-malloc-trim-overhead-mlock.c
  create mode 100644 malloc/tst-malloc-trim-overhead.c
 
@@ -258,7 +260,7 @@ index 1ed419a3..76008a8b 100644
      }
  
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index fe570d56..476508e9 100644
+index fe570d56..ed0d9a74 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -246,6 +246,9 @@
@@ -364,7 +366,7 @@ index fe570d56..476508e9 100644
  /*
     NONCONTIGUOUS_BIT indicates that MORECORE does not return contiguous
     regions.  Otherwise, contiguity is exploited in merging together,
-@@ -1589,6 +1671,78 @@ struct malloc_state
+@@ -1589,6 +1671,81 @@ struct malloc_state
    /* Memory allocated from the system in this arena.  */
    INTERNAL_SIZE_T system_mem;
    INTERNAL_SIZE_T max_system_mem;
@@ -413,6 +415,9 @@ index fe570d56..476508e9 100644
 +     its first chunk rather than from its last one.  */
 +  int trim_next_bin;
 +  bool trim_from_front;
++  /* Whether the next probe for the fault cost looks at the bins from
++     their first chunks.  */
++  bool trim_probe_front;
 +  /* Shortest time between two attempts to release pages, in
 +     milliseconds, so that looking for idle chunks takes at most a
 +     quarter of the budget.  */
@@ -443,7 +448,7 @@ index fe570d56..476508e9 100644
  };
  
  struct malloc_par
-@@ -1599,6 +1753,9 @@ struct malloc_par
+@@ -1599,6 +1756,9 @@ struct malloc_par
    INTERNAL_SIZE_T mmap_threshold;
    INTERNAL_SIZE_T arena_test;
    INTERNAL_SIZE_T arena_max;
@@ -453,7 +458,7 @@ index fe570d56..476508e9 100644
  
    /* Transparent Large Page support.  */
    enum thp_mode_t thp_mode;
-@@ -1753,6 +1910,990 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
+@@ -1753,6 +1913,1007 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
  #endif
  }
  
@@ -1098,12 +1103,17 @@ index fe570d56..476508e9 100644
 +  int looked = 0;
 +  int failed = 0;
 +  int i = 1;
++  /* Look at the bins from the other end each time, so that chunks whose
++     pages cannot be released do not keep the others from being tried.  */
++  bool front = av->trim_probe_front;
++  av->trim_probe_front = !front;
 +
 +  do
 +    {
 +      mbinptr bin = bin_at (av, i);
 +
-+      for (mchunkptr p = last (bin); p != bin; p = p->bk)
++      for (mchunkptr p = front ? bin->fd : bin->bk; p != bin;
++	   p = front ? p->fd : p->bk)
 +	{
 +	  if (++looked > TRIM_PROBE_CHUNKS)
 +	    return;
@@ -1123,10 +1133,8 @@ index fe570d56..476508e9 100644
 +	  /* A chunk whose pages cannot be released, for instance because
 +	     one is locked, is skipped, so that the next one is tried, but
 +	     at most TRIM_PROBE_FAILURES times, so that many such chunks do
-+	     not keep the arena lock for long.  The same chunks are tried
-+	     first again in the next window; this only delays the estimate,
-+	     since the pages of other chunks are still released by
-+	     trim_release_idle, and their reuse is then measured.  */
++	     not keep the arena lock for long.  They are not marked, so that
++	     they can be released once their pages are unlocked.  */
 +	  if (__madvise ((void *) page, n * ps, MADV_DONTNEED) != 0)
 +	    {
 +	      if (++failed >= TRIM_PROBE_FAILURES)
@@ -1322,9 +1330,15 @@ index fe570d56..476508e9 100644
 +
 +  /* The delay can only be chosen once the cost of a page fault is
 +     known.  Until it can be measured on memory that the program uses
-+     again, estimate it on first use and then once per window.  */
++     again, estimate it on first use and then once per window, but not
++     while the arena releases nothing: the probe counts against the
++     budget, so probing then could keep the cost over the budget and the
++     arena from ever releasing again.  The probe runs before the checks
++     of the allowance below; it is bounded instead, by
++     TRIM_PROBE_FAILURES chunks that fail and one that is measured.  */
 +  bool window_done = now - av->trim_window_start >= TRIM_WINDOW;
-+  if (av->trim_last_sample == 0 && (first_use || window_done))
++  if (av->trim_last_sample == 0 && (first_use || window_done)
++      && av->trim_delay != TRIM_DELAY_NEVER)
 +    trim_measure_fault (av);
 +
 +  if (window_done)
@@ -1348,7 +1362,15 @@ index fe570d56..476508e9 100644
 +     budget for up to TRIM_PAUSE_MAX milliseconds, 100 ms with a budget
 +     of 5%.  Spending it in smaller pieces would need more attempts, each
 +     with its own clock reading and search; the average stays within the
-+     budget either way.  */
++     budget either way.
++
++     What an attempt does not spend is not kept for later ones.  Keeping
++     it would release memory sooner after a peak: in peak-then-steady,
++     the steady phase then kept about 240 MB instead of 640 MB with 1%,
++     and 190 MB instead of 260 MB with 5%, at the same throughput.  But
++     the first attempt after each peak would then hold the arena lock for
++     up to TRIM_PAUSE_MAX milliseconds of budget, which other threads of
++     the arena would wait for, so it is not done.  */
 +  uint64_t allowance =(MIN (elapsed, TRIM_PAUSE_MAX) * 1000
 +			* mp_.trim_overhead);
 +  uint64_t start;
@@ -1444,7 +1466,7 @@ index fe570d56..476508e9 100644
  /* ------------------- Support for multiple arenas -------------------- */
  #include "arena.c"
  
-@@ -2244,7 +3385,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+@@ -2244,7 +3405,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
  			CHUNK_HDR_SZ | PREV_INUSE);
                set_foot (chunk_at_offset (old_top, old_size), CHUNK_HDR_SZ);
                set_head (old_top, old_size | PREV_INUSE | NON_MAIN_ARENA);
@@ -1459,7 +1481,7 @@ index fe570d56..476508e9 100644
              }
            else
              {
-@@ -2515,7 +3663,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+@@ -2515,7 +3683,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
                        /* If possible, release the rest. */
                        if (old_size >= MINSIZE)
                          {
@@ -1474,7 +1496,7 @@ index fe570d56..476508e9 100644
                          }
                      }
                  }
-@@ -2534,6 +3689,13 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+@@ -2534,6 +3709,13 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
    /* check that one of the above allocation paths succeeded */
    if ((unsigned long) (size) >= (unsigned long) (nb + MINSIZE))
      {
@@ -1488,7 +1510,7 @@ index fe570d56..476508e9 100644
        remainder_size = size - nb;
        remainder = chunk_at_offset (p, nb);
        av->top = remainder;
-@@ -3705,6 +4867,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3705,6 +4887,9 @@ _int_malloc (mstate av, size_t bytes)
                victim == av->last_remainder &&
                (unsigned long) (size) > (unsigned long) (nb + MINSIZE))
              {
@@ -1498,7 +1520,7 @@ index fe570d56..476508e9 100644
                /* split and reattach remainder */
                remainder_size = size - nb;
                remainder = chunk_at_offset (victim, nb);
-@@ -3736,6 +4901,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3736,6 +4921,9 @@ _int_malloc (mstate av, size_t bytes)
  
            if (size == nb)
              {
@@ -1508,7 +1530,7 @@ index fe570d56..476508e9 100644
                set_inuse_bit_at_offset (victim, size);
                if (av != &main_arena)
  		set_non_main_arena (victim);
-@@ -3850,6 +5018,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3850,6 +5038,9 @@ _int_malloc (mstate av, size_t bytes)
                remainder_size = size - nb;
                unlink_chunk (av, victim);
  
@@ -1518,7 +1540,7 @@ index fe570d56..476508e9 100644
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -3952,6 +5123,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3952,6 +5143,9 @@ _int_malloc (mstate av, size_t bytes)
                /* unlink */
                unlink_chunk (av, victim);
  
@@ -1528,7 +1550,7 @@ index fe570d56..476508e9 100644
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -4020,6 +5194,10 @@ _int_malloc (mstate av, size_t bytes)
+@@ -4020,6 +5214,10 @@ _int_malloc (mstate av, size_t bytes)
  
        if ((unsigned long) (size) >= (unsigned long) (nb + MINSIZE))
          {
@@ -1539,7 +1561,7 @@ index fe570d56..476508e9 100644
            remainder_size = size - nb;
            remainder = chunk_at_offset (victim, nb);
            av->top = remainder;
-@@ -4128,9 +5306,11 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
+@@ -4128,9 +5326,11 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
    free_perturb (chunk2mem(p), size - CHUNK_HDR_SZ);
  
    /* Consolidate backward.  */
@@ -1551,7 +1573,7 @@ index fe570d56..476508e9 100644
        size += prevsize;
        p = chunk_at_offset(p, -((long) prevsize));
        if (__glibc_unlikely (chunksize(p) != prevsize))
-@@ -4139,8 +5319,15 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
+@@ -4139,8 +5339,15 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
      }
  
    /* Write the chunk header, maybe after merging with the following chunk.  */
@@ -1567,7 +1589,7 @@ index fe570d56..476508e9 100644
  }
  
  /* Create a chunk at P of SIZE bytes, with SIZE potentially increased
-@@ -4219,6 +5406,46 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
+@@ -4219,6 +5426,46 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
    return size;
  }
  
@@ -1614,7 +1636,7 @@ index fe570d56..476508e9 100644
  /* If the total unused topmost memory exceeds trim threshold, ask malloc_trim
     to reduce top.  */
  static void
-@@ -4269,6 +5496,12 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4269,6 +5516,12 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
    mchunkptr        remainder;       /* extra space at end of newp */
    unsigned long    remainder_size;  /* its size */
  
@@ -1627,7 +1649,7 @@ index fe570d56..476508e9 100644
    /* oldmem size */
    if (__glibc_unlikely (chunksize_nomask (oldp) <= CHUNK_HDR_SZ
                          || oldsize >= av->system_mem
-@@ -4300,6 +5533,10 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4300,6 +5553,10 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
            (unsigned long) (newsize = oldsize + nextsize) >=
            (unsigned long) (nb + MINSIZE))
          {
@@ -1638,7 +1660,7 @@ index fe570d56..476508e9 100644
            set_head_size (oldp, nb | (av != &main_arena ? NON_MAIN_ARENA : 0));
            av->top = chunk_at_offset (oldp, nb);
            set_head (av->top, (newsize - nb) | PREV_INUSE);
-@@ -4315,6 +5552,16 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4315,6 +5572,16 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
          {
            newp = oldp;
            unlink_chunk (av, next);
@@ -1655,7 +1677,7 @@ index fe570d56..476508e9 100644
          }
  
        /* allocate, copy, free */
-@@ -4365,7 +5612,21 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4365,7 +5632,21 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
                  (av != &main_arena ? NON_MAIN_ARENA : 0));
        /* Mark remainder as inuse so free() won't complain */
        set_inuse_bit_at_offset (remainder, remainder_size);
@@ -1677,7 +1699,7 @@ index fe570d56..476508e9 100644
      }
  
    check_inuse_chunk (av, newp);
-@@ -4394,7 +5655,14 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
+@@ -4394,7 +5675,14 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
       power of 2, so it tops out at (PTRDIFF_MAX >> 1) + 1, leaving plenty of
       space to add MINSIZE and whatever checked_request2size adds to BYTES to
       get NB.  Consequently, total below also does not overflow.  */
@@ -1692,7 +1714,7 @@ index fe570d56..476508e9 100644
  
    if (m == NULL)
      return NULL;
-@@ -4434,11 +5702,20 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
+@@ -4434,11 +5722,20 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
        mchunkptr nextchunk = chunk_at_offset (p, size);
        mchunkptr remainder = chunk_at_offset (p, nb);
        set_head_size (p, nb);
@@ -1714,7 +1736,7 @@ index fe570d56..476508e9 100644
    check_inuse_chunk (av, p);
    return chunk2mem (p);
  }
-@@ -4497,15 +5774,29 @@ mtrim (mstate av, size_t pad)
+@@ -4497,15 +5794,29 @@ mtrim (mstate av, size_t pad)
          mbinptr bin = bin_at (av, i);
  
          /* A failed madvise counts as well, since it may have returned
@@ -1749,7 +1771,7 @@ index fe570d56..476508e9 100644
  
  #else
    return result;
-@@ -4812,6 +6103,14 @@ do_set_mxfast (size_t value)
+@@ -4812,6 +6123,14 @@ do_set_mxfast (size_t value)
    return 1;
  }
  
