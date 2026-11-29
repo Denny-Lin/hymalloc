@@ -325,17 +325,31 @@ static __thread enum hymalloc_thread_state hymalloc_thread_state
    handlers have run: that of the list of fork handlers again after each
    handler, that of the NSS configuration, and those of the lists of
    stdio streams.  Its own malloc is locked after all of them, because
-   code that holds one of them can call malloc.  The handlers here lock
-   the arenas before them.  So in a program with several threads, if one
-   thread forks while another holds one of those locks and waits for an
+   code that holds one of them can call malloc (glibc bug 19431, fixed
+   in 2.24 by that order).  The handlers here run before them.
+
+   The lock of the list of all stdio streams, the one of bug 19431, is
+   exported by glibc and recursive, so the prepare handler takes it
+   before the arenas; fork then takes it once more.  In the parent glibc
+   releases its own hold before the parent handler runs, which releases
+   the other.  The child handler resets it: glibc does so too when the
+   parent had several threads, and with one, it did not take it.
+
+   The others are internal.  So in a program with several threads, if
+   one thread forks while another holds one of them and waits for an
    arena, for instance while it loads the NSS configuration, fork waits
    for that lock and the other thread for the arena: the two hang.  The
    window is the time from these handlers to the fork itself.
 
    Allocators that replace malloc the same way, such as jemalloc and the
    tcmalloc of gperftools, lock in a handler of pthread_atfork too.
-   Locking after the locks of glibc can only be done inside glibc, as in
-   the glibc branch, so this is left as it is; the README lists it.  */
+   Locking after all the locks of glibc can only be done inside glibc, as
+   in the glibc branch, so this is left as it is; the README lists it.  */
+
+/* Exported by glibc since 2.2, not declared in its headers.  */
+extern void _IO_list_lock (void);
+extern void _IO_list_unlock (void);
+extern void _IO_list_resetlock (void);
 
 /* Whether the calling thread holds the locks of malloc for fork.  */
 static __thread bool hymalloc_fork_locked attribute_tls_model_ie;
@@ -345,6 +359,7 @@ hymalloc_fork_prepare (void)
 {
   if (__atomic_load_n (&hymalloc_state, __ATOMIC_ACQUIRE) == 2)
     {
+      _IO_list_lock ();
       __malloc_fork_lock_parent ();
       hymalloc_fork_locked = true;
     }
@@ -357,6 +372,7 @@ hymalloc_fork_parent (void)
     {
       hymalloc_fork_locked = false;
       __malloc_fork_unlock_parent ();
+      _IO_list_unlock ();
     }
 }
 
@@ -367,6 +383,7 @@ hymalloc_fork_child (void)
     {
       hymalloc_fork_locked = false;
       __malloc_fork_unlock_child ();
+      _IO_list_resetlock ();
     }
 }
 
