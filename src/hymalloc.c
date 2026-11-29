@@ -59,7 +59,7 @@ static const char hymalloc_banner[] __attribute__ ((used)) =
   "  LD_PRELOAD=/path/to/libhymalloc.so"
   " GLIBC_TUNABLES=glibc.malloc.trim_overhead=10 program\n"
   "trim_overhead is the time allowed for releasing idle memory, in tenths"
-  " of a percent; 0, the default, turns it off.\n"
+  " of a percent; the default is 10, 1%, and 0 turns it off.\n"
   "\n"
   "For bug reporting instructions, please see:\n"
   "<" HYMALLOC_URL "/issues>.\n";
@@ -149,7 +149,9 @@ static struct hymalloc_tunable hymalloc_tunables[] =
   { "tcache_max", NULL, false, 0, SIZE_MAX },
   { "tcache_count", NULL, false, 0, SIZE_MAX },
   { "hugetlb", NULL, false, 0, SIZE_MAX },
-  { "trim_overhead", NULL, true, 0, 1000 },
+  /* 1% unless set: in glibc the default is 0, which leaves malloc as it
+     was, but a program loads this library to have memory released.  */
+  { "trim_overhead", NULL, true, 0, 1000, true, 10 },
 };
 
 static struct hymalloc_tunable *

@@ -2,9 +2,10 @@
 # Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
 # SPDX-License-Identifier: LGPL-2.1-or-later
 #
-# run.sh LIBRARY TEST...: run each test with LIBRARY preloaded, once as
-# it is and once with glibc.malloc.trim_overhead=1000, so that idle free
-# pages are released as soon as possible.  Exit status 77 means that
+# run.sh LIBRARY TEST...: run each test with LIBRARY preloaded, once with
+# glibc.malloc.trim_overhead=0, which turns the release off, and once
+# with 1000, so that idle free pages are released as soon as possible.
+# A test that sets GLIBC_TUNABLES itself replaces these.  Exit status 77 means that
 # the test is not supported here.
 
 lib=$1
@@ -17,7 +18,7 @@ for t in "$@"; do
     if [ $mode = on ]; then
       tunables=glibc.malloc.trim_overhead=1000
     else
-      tunables=
+      tunables=glibc.malloc.trim_overhead=0
     fi
     out=$(GLIBC_TUNABLES=$tunables LD_PRELOAD=$lib "$t" 2>&1)
     status=$?

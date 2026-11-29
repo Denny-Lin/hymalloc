@@ -26,8 +26,8 @@ program when its behaviour changes.
   call took 1.6 ms, against 22.8 ms with `malloc_trim` each second.
 - **The malloc of glibc.** It is the malloc of glibc 2.44 with this one
   change, loaded with `LD_PRELOAD`. The usual `mallopt`, `malloc_trim`
-  and tunables keep working, and with no budget set it works as the
-  malloc of glibc.
+  and tunables keep working, and with the budget set to 0 it works as
+  the malloc of glibc.
 
 ## Performance at a glance
 
@@ -82,7 +82,7 @@ the rows marked *. The tests and how to run them are under
 
 ```sh
 make
-LD_PRELOAD=$PWD/libhymalloc.so GLIBC_TUNABLES=glibc.malloc.trim_overhead=10 ./program
+LD_PRELOAD=$PWD/libhymalloc.so ./program
 ```
 
 Run this from the top of the repository, whose path must not contain
@@ -90,9 +90,9 @@ spaces or colons, as `LD_PRELOAD` splits on them. After `make install`,
 which installs the library in `/usr/local/lib`, a program can also be
 linked with `-lhymalloc`.
 
-`glibc.malloc.trim_overhead` is the share of the run time that memory
-release may cost, in tenths of a percent: 10 is 1%, 50 is 5%. Without
-it, hymalloc releases nothing on its own. These glibc tunables and
+The budget is 1% of the run time. `glibc.malloc.trim_overhead` sets
+it in tenths of a percent: `GLIBC_TUNABLES=glibc.malloc.trim_overhead=50`
+is 5%, and 0 turns the release off. These glibc tunables and
 variables work as in glibc: `top_pad`, `perturb`, `mmap_threshold`,
 `trim_threshold`, `mmap_max`, `arena_max`, `arena_test`, `tcache_max`,
 `tcache_count` and `hugetlb`, and the `MALLOC_*` variables of the

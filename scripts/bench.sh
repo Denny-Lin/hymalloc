@@ -31,7 +31,7 @@ for i in $(seq "$rounds"); do
     for c in libc off 1% 5%; do
       case $c in
 	libc) preload=; tunables= ;;
-	off) preload=$lib; tunables= ;;
+	off) preload=$lib; tunables=glibc.malloc.trim_overhead=0 ;;
 	1%) preload=$lib; tunables=glibc.malloc.trim_overhead=10 ;;
 	5%) preload=$lib; tunables=glibc.malloc.trim_overhead=50 ;;
       esac
