@@ -118,11 +118,10 @@ counted after they have happened.
   glibc locks its own malloc last, so the change as part of glibc, on
   the `glibc` branch, does not have this limit.
 
-## Author
+## Contact
 
-Hungyu Lin, <dennylin0707@gmail.com>. Questions and bug reports are
-welcome in the issues of the
-[GitHub repository](https://github.com/Denny-Lin/hymalloc) or by email.
+Questions and bug reports are welcome in
+[GitHub issues](https://github.com/Denny-Lin/hymalloc/issues).
 
 ## Files
 
