@@ -42,37 +42,35 @@ back:
 
 | Test | Metric | System glibc 2.39 | `malloc_trim` each second | hymalloc, 1% | hymalloc, 5% |
 | --- | --- | ---: | ---: | ---: | ---: |
-| After a peak | RSS while working | 1016 MiB | 164 MiB | $\color{green}{\textsf{155 MiB}}$ | $\color{green}{\textsf{142 MiB}}$ |
-| After a peak | RSS at the end | 1015 MiB | 134 MiB | 134 MiB | $\color{green}{\textsf{131 MiB}}$ |
-| After a peak | Operations per second | 1114k | 1120k | 1119k | $\color{red}{\textsf{1084k}}$ |
-| After a peak | Slowest call, median of the runs | 11.0 ms | 22.8 ms | $\color{green}{\textsf{1.6 ms}}$ | $\color{green}{\textsf{5.0 ms}}$ |
-| After a peak | Minor page faults | 0.25 M | 0.93 M | 1.00 M | $\color{red}{\textsf{4.35 M}}$ |
-| Idle 1.5 s, after short work | Freed memory resident, mean | 100% | 33% | $\color{green}{\textsf{10\\%}}$ | $\color{green}{\textsf{3\\%}}$ |
-| Idle 1.5 s, after longer work | Freed memory resident, mean | 100% | 24% | $\color{red}{\textsf{75\\%}}$ | $\color{green}{\textsf{1\\%}}$ |
-| 8 threads after a peak | RSS while working | 1941 MiB | 348 MiB | 344 MiB | $\color{green}{\textsf{326 MiB}}$ |
-| 8 threads after a peak | Operations per second | 2539k | 2544k | 2535k | 2504k |
-| 8 threads after a peak | Minor page faults | 0.00 M | 0.29 M | $\color{red}{\textsf{0.82 M}}$ | $\color{red}{\textsf{9.44 M}}$ |
+| After a peak | RSS while working | 1016 MiB | 164 MiB | 155 MiB | **142 MiB** |
+| After a peak | RSS at the end | 1015 MiB | 134 MiB | 134 MiB | **131 MiB** |
+| After a peak | Operations per second | **1114k** | **1120k** | **1119k** | 1084k |
+| After a peak | Slowest call, median of the runs | 11.0 ms | 22.8 ms | **1.6 ms** | 5.0 ms |
+| After a peak | Minor page faults | **0.25 M** | 0.93 M | 1.00 M | 4.35 M |
+| Idle 1.5 s, after short work | Freed memory resident, mean | 100% | 33% | 10% | **3%** |
+| Idle 1.5 s, after longer work | Freed memory resident, mean | 100% | 24% | 75% | **1%** |
+| 8 threads after a peak | RSS while working | 1941 MiB | 348 MiB | 344 MiB | **326 MiB** |
+| 8 threads after a peak | Operations per second | **2539k** | **2544k** | **2535k** | **2504k** |
+| 8 threads after a peak | Minor page faults | **0.00 M** | 0.29 M | 0.82 M | 9.44 M |
 
-Green is better than `malloc_trim` each second and red is worse; the
-others differ by less than 2% or 0.1 M faults.
+The best value of each row is in bold, with the values within 2% of
+it.
 
-Against other allocators: each cell gives the other allocator, then
-how hymalloc at 1% compares with it. hymalloc used 155 MiB after a
-peak at 1119k operations per second, 344 MiB with 8 threads, and kept
-10% of freed memory resident while idle.
+Against other allocators, in the same tests:
 
-| Compared with | RSS after a peak | Speed after a peak | RSS with 8 threads | Idle after short work, resident |
+| Allocator | RSS after a peak | Speed after a peak | RSS with 8 threads | Idle after short work, resident |
 | --- | ---: | ---: | ---: | ---: |
-| jemalloc 5.3 | 454 MiB $\color{green}{\textsf{(66\\% less)}}$ | 926k/s $\color{green}{\textsf{(21\\% faster)}}$ | 919 MiB $\color{green}{\textsf{(63\\% less)}}$ | 100% $\color{green}{\textsf{(90\\% less)}}$ |
-| tcmalloc (gperftools 2.15, minimal) | 1082 MiB $\color{green}{\textsf{(86\\% less)}}$ | 1278k/s $\color{red}{\textsf{(12\\% slower)}}$ | 1883 MiB $\color{green}{\textsf{(82\\% less)}}$ | 100% $\color{green}{\textsf{(90\\% less)}}$ |
-| System glibc, `MALLOC_MMAP_THRESHOLD_=65536` | 837 MiB $\color{green}{\textsf{(81\\% less)}}$ | 1124k/s (the same) | 1038 MiB $\color{green}{\textsf{(67\\% less)}}$ | 0% $\color{red}{\textsf{(10 points more)}}$ |
-| mimalloc 3.7, `MIMALLOC_PURGE_DELAY=0` | 386 MiB $\color{green}{\textsf{(60\\% less)}}$ | 530k/s $\color{green}{\textsf{(2.1x faster)}}$ | 714 MiB $\color{green}{\textsf{(52\\% less)}}$ | 0% $\color{red}{\textsf{(10 points more)}}$ |
-| mimalloc 3.7 * | 976 MiB $\color{green}{\textsf{(84\\% less)}}$ | 1174k/s $\color{red}{\textsf{(3\\% slower)}}$ | not run | 100% $\color{green}{\textsf{(88\\% less)}}$ |
-| glibc 2.44 with the 2026 RFC * | 138 MiB $\color{red}{\textsf{(13\\% more)}}$ | 420k/s $\color{green}{\textsf{(2.7x faster)}}$ | not run | 100% $\color{green}{\textsf{(88\\% less)}}$ |
+| **hymalloc, 1%** | 155 MiB | 1119k/s | **344 MiB** | 10% |
+| jemalloc 5.3 | 454 MiB | 926k/s | 919 MiB | 100% |
+| tcmalloc (gperftools 2.15, minimal) | 1082 MiB | **1278k/s** | 1883 MiB | 100% |
+| System glibc, `MALLOC_MMAP_THRESHOLD_=65536` | 837 MiB | 1124k/s | 1038 MiB | **0%** |
+| mimalloc 3.7, `MIMALLOC_PURGE_DELAY=0` | 386 MiB | 530k/s | 714 MiB | **0%** |
+| mimalloc 3.7 * | 976 MiB | 1174k/s | not run | 100% |
+| glibc 2.44 with the 2026 RFC * | **138 MiB** | 420k/s | not run | 100% |
 
-Green is where hymalloc is better and red where it is worse. Rows
-marked * come from another run, in which hymalloc used 156 MiB at
-1139k/s and kept 12% while idle.
+The best value of each column is in bold. Rows marked * come from
+another run, in which hymalloc used 156 MiB at 1139k/s and kept 12%
+while idle.
 
 Medians of three runs, two with 8 threads and when idle, on Apple M5,
 Docker Linux VM (aarch64), Ubuntu 24.04, all in the same runs except
