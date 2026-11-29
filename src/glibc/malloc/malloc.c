@@ -2977,6 +2977,14 @@ trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
       av->trim_refaulted += pages;
       if (now - freed >= av->trim_delay)
 	av->trim_refaulted_late += pages;
+      /* With perturb, _int_malloc has already filled P, and the sample
+	 below writes 0 to the first byte of up to TRIM_FAULT_PAGES of
+	 its pages after the fill; the measurement is also low, as those
+	 pages were written to already.  This needs a record that counts
+	 as released while perturb is on, which free does not make with
+	 perturb (see trim_record_released), so only perturb turned on
+	 after a release could reach it, and tests have not.  To change
+	 in the next version: no sample while perturb_byte is set.  */
       if (skip != UINT32_MAX)
 	trim_sample_fault (av, p, start + (uintptr_t) skip * ps, end, now);
     }
