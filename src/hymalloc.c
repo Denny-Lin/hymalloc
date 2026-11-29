@@ -337,9 +337,12 @@ static __thread enum hymalloc_thread_state hymalloc_thread_state
 
    The others are internal.  So in a program with several threads, if
    one thread forks while another holds one of them and waits for an
-   arena, for instance while it loads the NSS configuration, fork waits
-   for that lock and the other thread for the arena: the two hang.  The
-   window is the time from these handlers to the fork itself.
+   arena, fork waits for that lock and the other thread for the arena:
+   the two hang.  popen allocates the file actions of posix_spawn with
+   the lock of its list of streams held, and pthread_atfork grows the
+   list of fork handlers with its lock held, which fork releases while a
+   handler runs.  The NSS configuration is read with its lock released.
+   The window is the time from these handlers to the fork itself.
 
    Allocators that replace malloc the same way, such as jemalloc and the
    tcmalloc of gperftools, lock in a handler of pthread_atfork too.
