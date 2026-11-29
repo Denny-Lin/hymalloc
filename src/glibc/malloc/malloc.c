@@ -2780,7 +2780,8 @@ trim_update_delay (mstate av, uint64_t now)
 	 The time to release pages does not count here.  It is paid from
 	 trim_credit, which pays the faults too, so that over
 	 TRIM_CREDIT_WINDOWS windows the arena spends no more than its
-	 budget.  Counted here as well, the release of memory freed after
+	 budget, except for faults beyond the debt of one window, see
+	 below.  Counted here as well, the release of memory freed after
 	 a peak, which is not used again, made the delay longer, and the
 	 arena stopped releasing for a few windows after each peak.
 
@@ -2822,6 +2823,20 @@ trim_update_delay (mstate av, uint64_t now)
     }
 
   av->trim_credit -= (int64_t) av->trim_refaulted * fault;
+
+  /* The faults have happened and cannot be undone; what the debt does is
+     keep the arena from releasing until the budget has paid it off.  A
+     new peak that uses much memory again that was released long before,
+     with a fault cost measured high on a busy machine, made the debt so
+     large that with 1% the arena released nothing for over 30 s, and
+     kept 1 GB.  So the debt is at most the budget of one window.  Faults
+     that keep costing more than the budget still make the delay longer
+     above.  With the fault cost measured 8 times as high, the steady
+     phase of peak-then-steady kept 219 MB on average, against 265 MB
+     with a debt of up to TRIM_CREDIT_WINDOWS windows and 493 MB without
+     a limit.  */
+  av->trim_credit = MAX (av->trim_credit,
+			 -((int64_t) TRIM_WINDOW * 1000 * mp_.trim_overhead));
 
   /* Halve the sums so that older windows count less.  */
   for (int i = 0; i < TRIM_BUCKETS; i++)
@@ -3017,7 +3032,8 @@ trim_release_idle (mstate av)
      dropped: with 1%, after 30 s idle and faults of 150 ms, the credit
      is 100 ms where paying in the order of time would leave -50 ms.
      Over the whole time, the arena still spends no more than its
-     budget, so this is left as it is.  */
+     budget, apart from the debt that trim_update_delay forgives, so
+     this is left as it is.  */
   av->trim_credit = MIN (av->trim_credit,
 			 ((int64_t) TRIM_CREDIT_WINDOWS * TRIM_WINDOW * 1000
 			  * mp_.trim_overhead));
@@ -3041,7 +3057,8 @@ trim_release_idle (mstate av)
      the steady phase kept 156 to 160 MB instead of 207 MB.  The cost is that
      within TRIM_CREDIT_WINDOWS windows, an arena can spend more than its
      budget for a while; over that time, it spends no more than the
-     budget.  */
+     budget, except for faults beyond the debt that trim_update_delay
+     allows.  */
   av->trim_last_release = now;
   if (av->trim_credit <= 0)
     return;
