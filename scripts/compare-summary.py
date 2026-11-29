@@ -55,6 +55,11 @@ for i in ("1", "2", "3"):
     plan += [(i, "p", c) for c in configs]
     if i != "3":
         plan += [(i, t, c) for c in configs for t in "lam"]
+# Not checked yet, to add in the next version: that each planned run
+# printed its result line, and that every configuration of compare.sh
+# is in the output.  A run that ended with status 0 and printed its
+# banner but no result passes, and a configuration missing from the
+# output is not planned, as configs come from the output.
 bad = []
 for k in plan:
     why = []
