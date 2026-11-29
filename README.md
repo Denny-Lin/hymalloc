@@ -4,16 +4,17 @@ A glibc-based malloc replacement for Linux that learns when to return
 freed heap pages to the system.
 
 hymalloc targets the high RSS that stays after `free()`, as an
-alternative to calling `malloc_trim()` on a timer. Load it with `LD_PRELOAD`: each
-arena learns how long freed memory stays unused, and releases it
-within a budget of the run time, 1% by default.
+alternative to calling `malloc_trim()` on a timer. Load it with
+`LD_PRELOAD`: each arena learns how long freed memory stays unused, and
+releases it at a cost that targets a share of the run time, 1% per
+arena by default.
 
 ## Performance
 
-**In these tests, with the default 1% budget, the program used 85%
+In these tests, with the default 1% budget, the program used 85%
 less memory than with the system glibc while working after a peak, at
 the same speed, and less than with `malloc_trim` each second; its
-slowest free and malloc took 1.6 ms, against 22.8 ms.**
+slowest free and malloc took 1.6 ms, against 22.8 ms.
 
 | Allocator | RSS after a peak | Slowest free and malloc after a peak | Speed after a peak | RSS with 8 threads | p99.9 with 8 threads | Freed memory resident while idle after longer work |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
