@@ -15,13 +15,43 @@ Linux VM (aarch64), Ubuntu 24.04, with the library at commit
 | After a peak | Slowest call, median of the runs | 11.0 ms | 22.8 ms | **1.6 ms** | 5.0 ms |
 | After a peak | Minor page faults | **0.25 M** | 0.93 M | 1.00 M | 4.35 M |
 | Idle 1.5 s, after short work | Freed memory resident, mean | 100% | 33% | 10% | **3%** |
-| Idle 1.5 s, after longer work | Freed memory resident, mean | 100% | 24% | 75% | **1%** |
+| Idle 1.5 s, after longer work * | Freed memory resident, mean | 100% | 24% | 75% | **1%** |
 | 8 threads after a peak | RSS while working | 1941 MiB | 348 MiB | 344 MiB | **326 MiB** |
 | 8 threads after a peak | Operations per second | **2539k** | **2544k** | **2535k** | **2504k** |
 | 8 threads after a peak | Minor page faults | **0.00 M** | 0.29 M | 0.82 M | 9.44 M |
 
 The best value of each row is in bold, with the values within 2% of
 it.
+
+\* Two rounds of the first runs, which gave 3.5% and 83.5% for
+hymalloc at 1%. The 12 rounds below replace them in the README.
+
+## Idle after longer work, 12 rounds
+
+`learning-phases -f 300` with `malloc_trim` each second and hymalloc at
+1% and 5%, at commit `ce59fef`, each run a new process. Each round ran
+the three in one of the six orders, each order twice, and the rounds in
+a shuffled order. Each value is the median of the freed memory resident
+during the six 1.5 s waits of a run.
+
+| Round | `malloc_trim` each second | hymalloc, 1% | hymalloc, 5% |
+| ---: | ---: | ---: | ---: |
+| 1 | 31.7% | 84.3% | 0.9% |
+| 2 | 30.0% | 74.1% | 0.9% |
+| 3 | 30.3% | 1.5% | 0.9% |
+| 4 | 30.8% | 1.2% | 1.1% |
+| 5 | 30.9% | 69.4% | 1.1% |
+| 6 | 18.3% | 86.9% | 1.1% |
+| 7 | 31.9% | 87.9% | 1.1% |
+| 8 | 33.0% | 2.6% | 1.1% |
+| 9 | 30.9% | 1.5% | 1.1% |
+| 10 | 30.7% | 33.5% | 1.1% |
+| 11 | 29.8% | 1.6% | 1.1% |
+| 12 | 17.3% | 54.5% | 1.1% |
+
+Over all 72 waits, the medians are 32.7%, 58.75% and 1.1%. With 1%,
+5 rounds kept less than `malloc_trim` each second in the same round and
+7 kept more; allocating the 30 MiB again took about 10 ms in all three.
 
 ## Other allocators
 
