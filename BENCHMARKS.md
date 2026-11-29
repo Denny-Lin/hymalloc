@@ -36,7 +36,8 @@ it.
 | glibc 2.44 with the 2026 RFC * | 138 MiB | 420k/s | not run | 100% |
 
 Rows marked * come from another run, in which hymalloc used 156 MiB
-at 1139k/s and kept 12% while idle.
+at 1139k/s and kept 12% while idle. `scripts/compare.sh` runs mimalloc only with
+`MIMALLOC_PURGE_DELAY=0`, and the RFC needs a glibc build of its own.
 
 ## Tests
 

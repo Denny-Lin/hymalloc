@@ -1,42 +1,21 @@
 # hymalloc
 
-A malloc that learns when to give memory back.
+A glibc-based malloc replacement for Linux that learns when to return
+freed heap pages to the system.
 
-glibc keeps the memory that a program frees below the top of its heap,
-so a program that once reached a peak keeps that memory for the rest of
-its life. Today you call `malloc_trim` on a timer, or switch to an
-allocator that waits a fixed time before it releases memory. Either
-way, someone has to guess a delay, and the right one depends on the
-program: too short and the program faults the same memory back in, too
-long and the memory stays resident.
-
-hymalloc learns the delay instead. Each arena watches how long its
-freed memory stays unused before the program takes it again, measures
-what a page fault costs on this machine, and releases memory as soon as
-the expected faults fit in a share of the run time that you choose.
-It keeps learning while the program runs, so the delay follows the
-program when its behaviour changes.
-
-- **One setting, no delays to tune.** You choose how much time memory
-  release may cost, for instance 1%; the delay is learned.
-- **Learned from the program, measured on the machine.** Reuse times
-  and page fault costs are observed, not assumed.
-- **Short pauses.** Memory is released in small steps inside `free`,
-  with no timer and no background thread. After a peak, the slowest
-  call of a run took 1.6 ms, against 22.8 ms with `malloc_trim` each
-  second, medians of three runs.
-- **The malloc of glibc.** It is the malloc of glibc 2.44 with this one
-  change, loaded with `LD_PRELOAD`. The usual `mallopt`, `malloc_trim`
-  and tunables keep working, and with the budget set to 0 it works as
-  the malloc of glibc.
+hymalloc targets the high RSS that stays after `free()`, as an
+alternative to calling `malloc_trim()` on a timer. Load it with `LD_PRELOAD`: each
+arena learns how long freed memory stays unused, and releases it
+within a budget of the run time, 1% by default.
 
 ## Performance
 
-**With a 1% budget, the program used 85% less memory than with the
-system glibc while working after a peak, at the same speed, and less
-than with `malloc_trim` each second, without its 23 ms stalls.**
+**In these tests, with the default 1% budget, the program used 85%
+less memory than with the system glibc while working after a peak, at
+the same speed, and less than with `malloc_trim` each second; its
+slowest free and malloc took 1.6 ms, against 22.8 ms.**
 
-| Allocator | RSS after a peak | Slowest call after a peak | Speed after a peak | RSS with 8 threads | p99.9 with 8 threads | Resident while idle after longer work |
+| Allocator | RSS after a peak | Slowest free and malloc after a peak | Speed after a peak | RSS with 8 threads | p99.9 with 8 threads | Freed memory resident while idle after longer work |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | System glibc 2.39 | 1016 MiB | 11.0 ms | 1114k/s | 1941 MiB | 28.4 µs | 100% |
 | System glibc, `malloc_trim` each second | 164 MiB | 22.8 ms | 1120k/s | 348 MiB | 28.4 µs | 24% |
@@ -65,7 +44,8 @@ spaces or colons, as `LD_PRELOAD` splits on them. After `make install`,
 which installs the library in `/usr/local/lib`, a program can also be
 linked with `-lhymalloc`.
 
-The budget is 1% of the run time. `glibc.malloc.trim_overhead` sets
+The default budget is a target of 1% of the run time for each arena.
+`glibc.malloc.trim_overhead` sets
 it in tenths of a percent: `GLIBC_TUNABLES=glibc.malloc.trim_overhead=50`
 is 5%, and 0 turns the release off. These glibc tunables and
 variables work as in glibc: `top_pad`, `perturb`, `mmap_threshold`,
