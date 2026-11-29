@@ -57,53 +57,33 @@ the build tree; other programs keep using the system glibc.
 - When such memory is allocated again, the arena counts the pages and
   how long they had been free, in a histogram with power-of-two
   buckets from 1 ms to about 4 s.
-- Once a second, the arena picks the shortest delay whose estimated
-  cost fits the budget: time spent releasing pages plus page faults on
-  reused memory. Older seconds count half as much as newer ones. The
-  fault cost is measured, not assumed. If the measured cost of the last
-  second was over budget, the delay doubles.
+- At most once a second, when a large chunk is freed, the arena picks
+  the shortest delay at which the page faults on memory used again
+  would have cost no more than the budget. Older seconds count half as
+  much as newer ones. The cost of a page fault is measured on memory
+  that the program uses again, not assumed.
+- The arena earns the budget as time passes and saves what it does not
+  spend for up to 10 s. Releasing pages and the page faults are paid
+  from it, so memory freed after a peak usually goes back within a few
+  seconds. Its debt is at most the budget of one second.
 - When a large chunk is freed, chunks that have been free for longer
   than the delay have their whole pages released with
   `MADV_DONTNEED`, as `malloc_trim` does.
 
+The budget is a target for each arena, not a hard limit: one release
+can take longer than what is left of it, and page faults are only
+counted after they have happened.
+
 ## Results
 
-Apple M5, Docker Linux VM (aarch64, 10 CPUs, 8 GB), glibc 2.44. Raw
-data and test logs are in `results/2026-11-26/`.
+`make check` in `malloc` passes on aarch64 with the feature off, with
+`trim_overhead=1000` set for every test, and with `MALLOC_DEBUG=1`:
+327 tests pass each time, and 42 are unsupported on that machine.
 
-`make check` in `malloc` passes with the feature off, with
-`trim_overhead=1000` set for every test, and with `MALLOC_DEBUG=1`.
-
-**Learning.** `bench/learning-phases.c` frees 30 MB and allocates it
-again after 20 ms, then after 1.5 s, then after 20 ms again.
-
-| Run | RSS, fast | RSS, slow | Realloc time, fast |
-| --- | ---: | ---: | ---: |
-| upstream | 31.5 MB | 31.5 MB | 3.1 ms |
-| budget 1% | 31.5 MB | 13.7 MB | 3.2 ms |
-| budget 5% | 31.0 MB | 2.5 MB | 3.3 ms |
-| `malloc_trim` every 10 ms | 2.5 MB | 2.5 MB | 8.2 ms |
-| `malloc_trim` every 1 s | 30.9 MB | 2.5 MB | 3.2 ms |
-
-The arena keeps memory that comes back after 20 ms and releases memory
-that stays unused. With 5%, the delay before release falls from 729 ms
-in the first slow cycle to about 50 ms.
-
-**After a peak.** `bench/peak-then-steady.c` reaches 1 GB, frees most
-of it, and keeps working with 64 MB. Mean of three rounds.
-
-| Run | RSS, steady | Ops/s, steady |
-| --- | ---: | ---: |
-| upstream | 1021 MB | 585k |
-| patched, off | 1020 MB | 588k |
-| budget 1% | 815 MB | 578k |
-| budget 5% | 393 MB | 547k |
-| `malloc_trim` every 100 ms | 155 MB | 558k |
-| `malloc_trim` every 1 s | 317 MB | 582k |
-
-Here a fixed `malloc_trim` every second does better than the learned
-delay, and the 5% run costs more than its budget. The cause is not
-measured yet.
+The same malloc, built as a library, is on the `main` branch, with its
+comparison against `malloc_trim` each second, jemalloc, tcmalloc and
+mimalloc. `results/2026-11-26/` holds the measurements of an earlier
+version of these patches.
 
 ## Limits
 
@@ -117,6 +97,10 @@ measured yet.
 - With `glibc.malloc.hugetlb=2` the feature is off.
 - Like `malloc_trim`, pages are released at the base page size, which
   splits transparent huge pages that are only partly free.
+
+## Author
+
+Hungyu Lin, <dennylin0707@gmail.com>.
 
 ## License
 
