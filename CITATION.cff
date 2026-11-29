@@ -6,7 +6,7 @@ authors:
   - given-names: Hungyu
     family-names: Lin
     email: dennylin0707@gmail.com
-version: 0.1.0
+version: 0.2.0
 license: LGPL-2.1-or-later
 repository-code: "https://github.com/Denny-Lin/hymalloc"
 keywords:

@@ -1701,9 +1701,18 @@ struct malloc_state
   uint32_t trim_reused[TRIM_BUCKETS];
   /* Pages used again in this window after they had been released.  */
   uint32_t trim_refaulted;
-  /* Released pages used again since the last measurement of their
-     faults, over windows, see trim_should_sample.  */
-  uint32_t trim_since_sample;
+  /* Of those, the pages that had been free for the delay or longer.  */
+  uint32_t trim_refaulted_late;
+  /* Released pages used again in the current reuse, see
+     trim_should_sample.  64 bits, so that a reuse that goes on for good
+     does not stop the count, and with it the doubling of
+     trim_next_sample.  */
+  uint64_t trim_since_sample;
+  /* When a released page was last used again, in milliseconds.  */
+  uint64_t trim_last_refault;
+  /* Released pages used again in the current reuse at which to measure
+     the faults next.  */
+  uint64_t trim_next_sample;
   /* Time a free chunk stays unused before its pages are released, in
      milliseconds.  0 until the arena first uses this feature.  */
   uint32_t trim_delay;
@@ -2267,38 +2276,90 @@ trim_sample_fault (mstate av, mchunkptr victim, uintptr_t from,
   uint64_t cost = MIN (times[n / 2], UINT32_MAX);
   cost = MAX (cost, 1);
 
+  /* The first measurement replaces the estimate of trim_measure_fault,
+     whatever N is.  If the program takes many small pieces before
+     writing to any, the piece that reaches TRIM_SAMPLE_AFTER may be
+     measured on one page that is the first fault after idle, several
+     times the cost.  The estimate is then too high: the arena keeps
+     memory longer, which costs no speed, and each later measurement
+     takes a quarter of it back.  Weighing by N was tried, but changes
+     every estimate for this rare case; this is left as it is.  */
   if (av->trim_last_sample == 0)
     av->trim_fault_cost = cost;
   else
     av->trim_fault_cost = (3 * (uint64_t) av->trim_fault_cost + cost) / 4;
   av->trim_last_sample = now;
-  av->trim_since_sample = 0;
+  av->trim_next_sample = 2 * av->trim_since_sample;
 }
 
-/* Whether to measure the faults of released memory of arena AV that is
-   used again at time NOW: at most once per window, and only once
-   TRIM_SAMPLE_AFTER released pages have been used again since the last
-   measurement, before the allocation that would be measured, so that a
-   large allocation that comes first is not measured from its first
-   pages.  The count goes on over windows, so that an arena that uses one
-   large released chunk again per window is measured too.
+/* Count PAGES released pages of arena AV that one allocation uses again
+   at time NOW, and say whether to measure their faults: the number of
+   those pages to skip before the measured ones, or UINT32_MAX for no
+   measurement.  A reuse is a run of such allocations without a gap of
+   a window.  Within one, the faults are measured once TRIM_SAMPLE_AFTER
+   released pages have been used again, from the page of the allocation
+   that reaches that count, so that the first pages of a reuse are not
+   measured, and then each time the count of the reuse has doubled, so
+   that a long reuse is measured a few times, mostly well after its
+   start.  If fewer than TRIM_FAULT_PAGES pages of the allocation are
+   left from there, the measured pages end at its end instead, so that
+   the median is still taken over that many pages where the allocation
+   has them.  A reuse that goes on for longer than a window is measured at
+   least once per window as well.  Counting the pages of the allocation
+   before the choice lets a reuse that is one large allocation be
+   measured too: counted after it, such a reuse would never reach the
+   count, as the next one starts again from 0.
 
-   The measurement can still fall on the first faults after the program
-   has been idle, which are all slower than the ones that follow: in a
-   program that used 30 MB again after 1.5 s idle, the median of the
-   first 30 pages was about 1.8 us, while the whole reuse cost about
-   1.1 us per page.  The estimate is then too high, and the arena
-   releases less than its budget would pay for, not more.  Measuring
-   later in a reuse would need to know where it ends; this is left as it
-   is.  An arena that uses fewer released pages again than
-   TRIM_SAMPLE_AFTER is not measured, and keeps the estimate of
-   trim_measure_fault; its faults cost little.  */
-static __always_inline bool
-trim_should_sample (mstate av, uint64_t now)
+   The first faults of a reuse, after the program has been idle, are
+   much slower than the ones that follow.  In a program that used 30 MB
+   again after 1.5 s idle, in a Linux VM, they took about 1.8 to 2.6 us,
+   while a page fault took about 0.26 us in a loop; measured only there,
+   the estimate came out at about 1.9 us, the cost of that reuse sat
+   near the budget of 1%, and from round to round the arena kept 1 to
+   88% of the memory while idle.  With the measurements spread over the
+   reuse, the estimate fell to 1.1 to 1.5 us and the arena released the
+   memory in each of 6 runs.  A reuse that is one allocation is still
+   measured in its first faults, since malloc measures before the
+   program writes to the rest.  The median of a few of them is close to
+   the cost of the whole reuse: a program that used 1 MB again in one
+   allocation after 1.5 s idle took about 2.0 us per page to write to
+   it all, and the estimate was 1.5 to 2.1 us.  The very first fault is
+   not: measured alone, in a reuse of 128 pages, it gave 7 to 8 us,
+   which is why the measured pages are moved back from the end of the
+   allocation.  An arena that uses fewer released pages again than
+   TRIM_SAMPLE_AFTER in each reuse is not measured, and keeps the
+   estimate of trim_measure_fault; its faults cost little.  With pages
+   of 16 or 64 KiB this includes a reuse of 1 MB, of 64 or 16 pages:
+   at most 127 faults per window, far below the budget.  Counting such
+   reuses together would measure them, but then the allocation that
+   reaches the count is often a small one at the start of a reuse,
+   whose few pages are the first faults after the program was idle, and
+   which would replace the estimate with several times the cost; this
+   is left as it is.  */
+static __always_inline uint32_t
+trim_should_sample (mstate av, uint64_t now, uint32_t pages)
 {
-  return (av->trim_since_sample >= TRIM_SAMPLE_AFTER
-	  && (av->trim_last_sample == 0
-	      || now - av->trim_last_sample >= TRIM_WINDOW));
+  if (now - av->trim_last_refault > TRIM_WINDOW
+      || av->trim_next_sample == 0)
+    {
+      av->trim_since_sample = 0;
+      av->trim_next_sample = TRIM_SAMPLE_AFTER;
+    }
+  av->trim_last_refault = now;
+  uint64_t before = av->trim_since_sample;
+  av->trim_since_sample = before + pages;
+  uint64_t at;
+  if (av->trim_since_sample >= av->trim_next_sample)
+    at = av->trim_next_sample;
+  else if (av->trim_since_sample >= TRIM_SAMPLE_AFTER
+	   && now - av->trim_last_sample >= TRIM_WINDOW)
+    at = TRIM_SAMPLE_AFTER;
+  else
+    return UINT32_MAX;
+  /* The page that reaches AT is page AT - BEFORE - 1 of the
+     allocation.  */
+  uint64_t skip = at > before ? at - before - 1 : 0;
+  return MIN (skip, pages - MIN (pages, TRIM_FAULT_PAGES));
 }
 
 /* Count PAGES pages of arena AV that are used again after they had been
@@ -2380,11 +2441,12 @@ trim_count_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
   if (!trim_now (&now) || now < freed)
     return;
   trim_count_reused (av, pages, now - freed);
-  bool sample = trim_should_sample (av, now);
+  uint32_t skip = trim_should_sample (av, now, pages);
   av->trim_refaulted += pages;
-  av->trim_since_sample += pages;
-  if (sample)
-    trim_sample_fault (av, victim, (uintptr_t) victim,
+  if (now - freed >= av->trim_delay)
+    av->trim_refaulted_late += pages;
+  if (skip != UINT32_MAX)
+    trim_sample_fault (av, victim, first + (uintptr_t) skip * ps,
 		       MIN ((uintptr_t) victim + nb,
 			    ALIGN_DOWN ((uintptr_t) victim + size, ps)),
 		       now);
@@ -2619,11 +2681,13 @@ trim_note_top_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T nb)
   while (i < TRIM_BUCKETS - 1 && now - freed >= (2U << i))
     i++;
   av->trim_reused[i] += pages;
-  bool sample = trim_should_sample (av, now);
+  uint32_t skip = trim_should_sample (av, now, pages);
   av->trim_refaulted += pages;
-  av->trim_since_sample += pages;
-  if (sample)
-    trim_sample_fault (av, victim, start, end, now);
+  if (now - freed >= av->trim_delay)
+    av->trim_refaulted_late += pages;
+  if (skip != UINT32_MAX)
+    trim_sample_fault (av, victim, ALIGN_DOWN (start, ps) + (uintptr_t) skip * ps,
+		       end, now);
 }
 
 /* The bins that can hold chunks of TRIM_MIN_SIZE bytes or more are the
@@ -2806,8 +2870,12 @@ trim_update_delay (mstate av, uint64_t now)
 	}
 
       /* If the faults of this window alone cost more than its budget,
-	 back off whatever the estimate says.  */
-      uint64_t cost = av->trim_refaulted * fault;
+	 back off whatever the estimate says.  Only pages that had been
+	 free for the current delay or longer count: those released under
+	 an earlier, shorter delay would not be released now, and counted
+	 too, they made a delay that had just grown grow again, up to
+	 TRIM_DELAY_NEVER.  */
+      uint64_t cost = av->trim_refaulted_late * fault;
       if (cost > window * 1000 * mp_.trim_overhead
 	  && av->trim_delay != TRIM_DELAY_NEVER)
 	{
@@ -2844,6 +2912,7 @@ trim_update_delay (mstate av, uint64_t now)
   av->trim_past_release_time /= 2;
   av->trim_past_window_time /= 2;
   av->trim_refaulted = 0;
+  av->trim_refaulted_late = 0;
   av->trim_release_time = 0;
   av->trim_window_start = now;
 }
@@ -2904,11 +2973,12 @@ trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
   av->trim_reused[i] += pages;
   if (av->trim_held_released)
     {
-      bool sample = trim_should_sample (av, now);
+      uint32_t skip = trim_should_sample (av, now, pages);
       av->trim_refaulted += pages;
-      av->trim_since_sample += pages;
-      if (sample)
-	trim_sample_fault (av, p, start, end, now);
+      if (now - freed >= av->trim_delay)
+	av->trim_refaulted_late += pages;
+      if (skip != UINT32_MAX)
+	trim_sample_fault (av, p, start + (uintptr_t) skip * ps, end, now);
     }
 }
 

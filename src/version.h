@@ -4,7 +4,7 @@
 #ifndef HYMALLOC_VERSION_H
 #define HYMALLOC_VERSION_H
 
-#define HYMALLOC_VERSION "0.1.0"
+#define HYMALLOC_VERSION "0.2.0"
 #define HYMALLOC_AUTHOR "Hungyu Lin"
 #define HYMALLOC_EMAIL "dennylin0707@gmail.com"
 #define HYMALLOC_URL "https://github.com/Denny-Lin/hymalloc"
