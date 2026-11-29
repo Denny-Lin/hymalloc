@@ -1,4 +1,4 @@
-From 026ab3af57bbbbb2fac02a3af1610b4acbec91f8 Mon Sep 17 00:00:00 2001
+From c170ca70fb8018732d17a73862cb22de62d7c63a Mon Sep 17 00:00:00 2001
 From: Hungyu Lin <dennylin0707@gmail.com>
 Date: Sat, 28 Nov 2026 06:02:19 -0800
 Subject: [PATCH 3/3] malloc: Release idle free pages automatically
@@ -27,7 +27,11 @@ arena picks the shortest delay for which the page faults on the
 reused pages would have stayed within the budget given by the
 tunable, in tenths of a percent of the elapsed time.  Older seconds
 count half as much as newer ones.  If the faults of the last second
-cost more than its budget, the delay doubles.
+cost more than its budget, the delay doubles; only the pages that had
+been free for the delay or longer count for this, since the others
+were released under an earlier, shorter delay, and charging them to
+the current one made it double again and again after the program had
+slowed down.
 
 The arena earns the budget as time passes and keeps what it does not
 spend, up to the budget of 10 seconds; releasing pages, looking for
@@ -47,12 +51,18 @@ another took about 0.5 us each, and faults after the program had been
 idle up to 40 us.  So the cost is measured where it happens: when the
 program allocates memory that was released, malloc writes the first
 byte of up to 32 pages of the allocation, times each of them and takes
-the median, at most once a second and once 128 released pages have
-been used again since the last time, counted over seconds; the first
-faults after the program has been idle cost several times more than
-the ones after them, so fewer pages make released memory look too
-expensive, and the estimate can still come out higher than the cost of
-a whole reuse.  Until then, it is estimated by releasing and touching
+the median.  A reuse is a run of such allocations without a pause of
+a second.  Within one, this happens once 128 released pages have been
+used again, from the page of the allocation that reaches that count,
+or from 32 pages before its end if fewer are left, then each time the
+count has doubled, and at least once a second.  The first faults after
+the program has been idle cost several times more than the ones after
+them: measured only at the start of a reuse of 30 MB, the estimate came
+out at about 1.9 us, near the 1% budget for that program, and from run
+to run the arena kept between 1% and 88% of the memory while idle; with
+the measurements spread over the reuse, it was 1.1 to 1.5 us.  A reuse
+of fewer than 128 pages is not measured; its faults cost little.  Until
+then, it is estimated by releasing and touching
 up to 32 pages of a free chunk, once a second; the time this takes
 counts against the budget, at most four chunks whose pages cannot be
 released and 64 chunks in all are looked at each time, from either end
@@ -113,13 +123,13 @@ Signed-off-by: Hungyu Lin <dennylin0707@gmail.com>
  elf/dl-tunables.list                    |    5 +
  malloc/Makefile                         |   33 +-
  malloc/arena.c                          |   12 +
- malloc/malloc.c                         | 1566 ++++++++++++++++++++++-
+ malloc/malloc.c                         | 1636 ++++++++++++++++++++++-
  malloc/tst-malloc-trim-overhead-mlock.c |  117 ++
  malloc/tst-malloc-trim-overhead.c       |  115 ++
  manual/probes.texi                      |   15 +
  manual/tunables.texi                    |   19 +
  sysdeps/mach/hurd/malloc-machine.h      |    6 +-
- 9 files changed, 1879 insertions(+), 9 deletions(-)
+ 9 files changed, 1949 insertions(+), 9 deletions(-)
  create mode 100644 malloc/tst-malloc-trim-overhead-mlock.c
  create mode 100644 malloc/tst-malloc-trim-overhead.c
 
@@ -275,7 +285,7 @@ index 1ed419a3..76008a8b 100644
      }
  
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index fe570d56..7d371abd 100644
+index fe570d56..4b87aad8 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -246,6 +246,9 @@
@@ -398,7 +408,7 @@ index fe570d56..7d371abd 100644
  /*
     NONCONTIGUOUS_BIT indicates that MORECORE does not return contiguous
     regions.  Otherwise, contiguity is exploited in merging together,
-@@ -1589,6 +1688,98 @@ struct malloc_state
+@@ -1589,6 +1688,107 @@ struct malloc_state
    /* Memory allocated from the system in this arena.  */
    INTERNAL_SIZE_T system_mem;
    INTERNAL_SIZE_T max_system_mem;
@@ -409,9 +419,18 @@ index fe570d56..7d371abd 100644
 +  uint32_t trim_reused[TRIM_BUCKETS];
 +  /* Pages used again in this window after they had been released.  */
 +  uint32_t trim_refaulted;
-+  /* Released pages used again since the last measurement of their
-+     faults, over windows, see trim_should_sample.  */
-+  uint32_t trim_since_sample;
++  /* Of those, the pages that had been free for the delay or longer.  */
++  uint32_t trim_refaulted_late;
++  /* Released pages used again in the current reuse, see
++     trim_should_sample.  64 bits, so that a reuse that goes on for good
++     does not stop the count, and with it the doubling of
++     trim_next_sample.  */
++  uint64_t trim_since_sample;
++  /* When a released page was last used again, in milliseconds.  */
++  uint64_t trim_last_refault;
++  /* Released pages used again in the current reuse at which to measure
++     the faults next.  */
++  uint64_t trim_next_sample;
 +  /* Time a free chunk stays unused before its pages are released, in
 +     milliseconds.  0 until the arena first uses this feature.  */
 +  uint32_t trim_delay;
@@ -497,7 +516,7 @@ index fe570d56..7d371abd 100644
  };
  
  struct malloc_par
-@@ -1599,6 +1790,9 @@ struct malloc_par
+@@ -1599,6 +1799,9 @@ struct malloc_par
    INTERNAL_SIZE_T mmap_threshold;
    INTERNAL_SIZE_T arena_test;
    INTERNAL_SIZE_T arena_max;
@@ -507,7 +526,7 @@ index fe570d56..7d371abd 100644
  
    /* Transparent Large Page support.  */
    enum thp_mode_t thp_mode;
-@@ -1753,6 +1947,1208 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
+@@ -1753,6 +1956,1269 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
  #endif
  }
  
@@ -825,38 +844,90 @@ index fe570d56..7d371abd 100644
 +  uint64_t cost = MIN (times[n / 2], UINT32_MAX);
 +  cost = MAX (cost, 1);
 +
++  /* The first measurement replaces the estimate of trim_measure_fault,
++     whatever N is.  If the program takes many small pieces before
++     writing to any, the piece that reaches TRIM_SAMPLE_AFTER may be
++     measured on one page that is the first fault after idle, several
++     times the cost.  The estimate is then too high: the arena keeps
++     memory longer, which costs no speed, and each later measurement
++     takes a quarter of it back.  Weighing by N was tried, but changes
++     every estimate for this rare case; this is left as it is.  */
 +  if (av->trim_last_sample == 0)
 +    av->trim_fault_cost = cost;
 +  else
 +    av->trim_fault_cost = (3 * (uint64_t) av->trim_fault_cost + cost) / 4;
 +  av->trim_last_sample = now;
-+  av->trim_since_sample = 0;
++  av->trim_next_sample = 2 * av->trim_since_sample;
 +}
 +
-+/* Whether to measure the faults of released memory of arena AV that is
-+   used again at time NOW: at most once per window, and only once
-+   TRIM_SAMPLE_AFTER released pages have been used again since the last
-+   measurement, before the allocation that would be measured, so that a
-+   large allocation that comes first is not measured from its first
-+   pages.  The count goes on over windows, so that an arena that uses one
-+   large released chunk again per window is measured too.
++/* Count PAGES released pages of arena AV that one allocation uses again
++   at time NOW, and say whether to measure their faults: the number of
++   those pages to skip before the measured ones, or UINT32_MAX for no
++   measurement.  A reuse is a run of such allocations without a gap of
++   a window.  Within one, the faults are measured once TRIM_SAMPLE_AFTER
++   released pages have been used again, from the page of the allocation
++   that reaches that count, so that the first pages of a reuse are not
++   measured, and then each time the count of the reuse has doubled, so
++   that a long reuse is measured a few times, mostly well after its
++   start.  If fewer than TRIM_FAULT_PAGES pages of the allocation are
++   left from there, the measured pages end at its end instead, so that
++   the median is still taken over that many pages where the allocation
++   has them.  A reuse that goes on for longer than a window is measured at
++   least once per window as well.  Counting the pages of the allocation
++   before the choice lets a reuse that is one large allocation be
++   measured too: counted after it, such a reuse would never reach the
++   count, as the next one starts again from 0.
 +
-+   The measurement can still fall on the first faults after the program
-+   has been idle, which are all slower than the ones that follow: in a
-+   program that used 30 MB again after 1.5 s idle, the median of the
-+   first 30 pages was about 1.8 us, while the whole reuse cost about
-+   1.1 us per page.  The estimate is then too high, and the arena
-+   releases less than its budget would pay for, not more.  Measuring
-+   later in a reuse would need to know where it ends; this is left as it
-+   is.  An arena that uses fewer released pages again than
-+   TRIM_SAMPLE_AFTER is not measured, and keeps the estimate of
-+   trim_measure_fault; its faults cost little.  */
-+static __always_inline bool
-+trim_should_sample (mstate av, uint64_t now)
++   The first faults of a reuse, after the program has been idle, are
++   much slower than the ones that follow.  In a program that used 30 MB
++   again after 1.5 s idle, in a Linux VM, they took about 1.8 to 2.6 us,
++   while a page fault took about 0.26 us in a loop; measured only there,
++   the estimate came out at about 1.9 us, the cost of that reuse sat
++   near the budget of 1%, and from round to round the arena kept 1 to
++   88% of the memory while idle.  With the measurements spread over the
++   reuse, the estimate fell to 1.1 to 1.5 us and the arena released the
++   memory in each of 6 runs.  A reuse that is one allocation is still
++   measured in its first faults, since malloc measures before the
++   program writes to the rest.  The median of a few of them is close to
++   the cost of the whole reuse: a program that used 1 MB again in one
++   allocation after 1.5 s idle took about 2.0 us per page to write to
++   it all, and the estimate was 1.5 to 2.1 us.  The very first fault is
++   not: measured alone, in a reuse of 128 pages, it gave 7 to 8 us,
++   which is why the measured pages are moved back from the end of the
++   allocation.  An arena that uses fewer released pages again than
++   TRIM_SAMPLE_AFTER in each reuse is not measured, and keeps the
++   estimate of trim_measure_fault; its faults cost little.  With pages
++   of 16 or 64 KiB this includes a reuse of 1 MB, of 64 or 16 pages:
++   at most 127 faults per window, far below the budget.  Counting such
++   reuses together would measure them, but then the allocation that
++   reaches the count is often a small one at the start of a reuse,
++   whose few pages are the first faults after the program was idle, and
++   which would replace the estimate with several times the cost; this
++   is left as it is.  */
++static __always_inline uint32_t
++trim_should_sample (mstate av, uint64_t now, uint32_t pages)
 +{
-+  return (av->trim_since_sample >= TRIM_SAMPLE_AFTER
-+	  && (av->trim_last_sample == 0
-+	      || now - av->trim_last_sample >= TRIM_WINDOW));
++  if (now - av->trim_last_refault > TRIM_WINDOW
++      || av->trim_next_sample == 0)
++    {
++      av->trim_since_sample = 0;
++      av->trim_next_sample = TRIM_SAMPLE_AFTER;
++    }
++  av->trim_last_refault = now;
++  uint64_t before = av->trim_since_sample;
++  av->trim_since_sample = before + pages;
++  uint64_t at;
++  if (av->trim_since_sample >= av->trim_next_sample)
++    at = av->trim_next_sample;
++  else if (av->trim_since_sample >= TRIM_SAMPLE_AFTER
++	   && now - av->trim_last_sample >= TRIM_WINDOW)
++    at = TRIM_SAMPLE_AFTER;
++  else
++    return UINT32_MAX;
++  /* The page that reaches AT is page AT - BEFORE - 1 of the
++     allocation.  */
++  uint64_t skip = at > before ? at - before - 1 : 0;
++  return MIN (skip, pages - MIN (pages, TRIM_FAULT_PAGES));
 +}
 +
 +/* Count PAGES pages of arena AV that are used again after they had been
@@ -938,11 +1009,12 @@ index fe570d56..7d371abd 100644
 +  if (!trim_now (&now) || now < freed)
 +    return;
 +  trim_count_reused (av, pages, now - freed);
-+  bool sample = trim_should_sample (av, now);
++  uint32_t skip = trim_should_sample (av, now, pages);
 +  av->trim_refaulted += pages;
-+  av->trim_since_sample += pages;
-+  if (sample)
-+    trim_sample_fault (av, victim, (uintptr_t) victim,
++  if (now - freed >= av->trim_delay)
++    av->trim_refaulted_late += pages;
++  if (skip != UINT32_MAX)
++    trim_sample_fault (av, victim, first + (uintptr_t) skip * ps,
 +		       MIN ((uintptr_t) victim + nb,
 +			    ALIGN_DOWN ((uintptr_t) victim + size, ps)),
 +		       now);
@@ -1177,11 +1249,13 @@ index fe570d56..7d371abd 100644
 +  while (i < TRIM_BUCKETS - 1 && now - freed >= (2U << i))
 +    i++;
 +  av->trim_reused[i] += pages;
-+  bool sample = trim_should_sample (av, now);
++  uint32_t skip = trim_should_sample (av, now, pages);
 +  av->trim_refaulted += pages;
-+  av->trim_since_sample += pages;
-+  if (sample)
-+    trim_sample_fault (av, victim, start, end, now);
++  if (now - freed >= av->trim_delay)
++    av->trim_refaulted_late += pages;
++  if (skip != UINT32_MAX)
++    trim_sample_fault (av, victim, ALIGN_DOWN (start, ps) + (uintptr_t) skip * ps,
++		       end, now);
 +}
 +
 +/* The bins that can hold chunks of TRIM_MIN_SIZE bytes or more are the
@@ -1364,8 +1438,12 @@ index fe570d56..7d371abd 100644
 +	}
 +
 +      /* If the faults of this window alone cost more than its budget,
-+	 back off whatever the estimate says.  */
-+      uint64_t cost = av->trim_refaulted * fault;
++	 back off whatever the estimate says.  Only pages that had been
++	 free for the current delay or longer count: those released under
++	 an earlier, shorter delay would not be released now, and counted
++	 too, they made a delay that had just grown grow again, up to
++	 TRIM_DELAY_NEVER.  */
++      uint64_t cost = av->trim_refaulted_late * fault;
 +      if (cost > window * 1000 * mp_.trim_overhead
 +	  && av->trim_delay != TRIM_DELAY_NEVER)
 +	{
@@ -1402,6 +1480,7 @@ index fe570d56..7d371abd 100644
 +  av->trim_past_release_time /= 2;
 +  av->trim_past_window_time /= 2;
 +  av->trim_refaulted = 0;
++  av->trim_refaulted_late = 0;
 +  av->trim_release_time = 0;
 +  av->trim_window_start = now;
 +}
@@ -1462,11 +1541,12 @@ index fe570d56..7d371abd 100644
 +  av->trim_reused[i] += pages;
 +  if (av->trim_held_released)
 +    {
-+      bool sample = trim_should_sample (av, now);
++      uint32_t skip = trim_should_sample (av, now, pages);
 +      av->trim_refaulted += pages;
-+      av->trim_since_sample += pages;
-+      if (sample)
-+	trim_sample_fault (av, p, start, end, now);
++      if (now - freed >= av->trim_delay)
++	av->trim_refaulted_late += pages;
++      if (skip != UINT32_MAX)
++	trim_sample_fault (av, p, start + (uintptr_t) skip * ps, end, now);
 +    }
 +}
 +
@@ -1716,7 +1796,7 @@ index fe570d56..7d371abd 100644
  /* ------------------- Support for multiple arenas -------------------- */
  #include "arena.c"
  
-@@ -2244,7 +3640,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+@@ -2244,7 +3710,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
  			CHUNK_HDR_SZ | PREV_INUSE);
                set_foot (chunk_at_offset (old_top, old_size), CHUNK_HDR_SZ);
                set_head (old_top, old_size | PREV_INUSE | NON_MAIN_ARENA);
@@ -1731,7 +1811,7 @@ index fe570d56..7d371abd 100644
              }
            else
              {
-@@ -2515,7 +3918,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+@@ -2515,7 +3988,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
                        /* If possible, release the rest. */
                        if (old_size >= MINSIZE)
                          {
@@ -1746,7 +1826,7 @@ index fe570d56..7d371abd 100644
                          }
                      }
                  }
-@@ -2534,6 +3944,13 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
+@@ -2534,6 +4014,13 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
    /* check that one of the above allocation paths succeeded */
    if ((unsigned long) (size) >= (unsigned long) (nb + MINSIZE))
      {
@@ -1760,7 +1840,7 @@ index fe570d56..7d371abd 100644
        remainder_size = size - nb;
        remainder = chunk_at_offset (p, nb);
        av->top = remainder;
-@@ -3705,6 +5122,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3705,6 +5192,9 @@ _int_malloc (mstate av, size_t bytes)
                victim == av->last_remainder &&
                (unsigned long) (size) > (unsigned long) (nb + MINSIZE))
              {
@@ -1770,7 +1850,7 @@ index fe570d56..7d371abd 100644
                /* split and reattach remainder */
                remainder_size = size - nb;
                remainder = chunk_at_offset (victim, nb);
-@@ -3736,6 +5156,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3736,6 +5226,9 @@ _int_malloc (mstate av, size_t bytes)
  
            if (size == nb)
              {
@@ -1780,7 +1860,7 @@ index fe570d56..7d371abd 100644
                set_inuse_bit_at_offset (victim, size);
                if (av != &main_arena)
  		set_non_main_arena (victim);
-@@ -3850,6 +5273,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3850,6 +5343,9 @@ _int_malloc (mstate av, size_t bytes)
                remainder_size = size - nb;
                unlink_chunk (av, victim);
  
@@ -1790,7 +1870,7 @@ index fe570d56..7d371abd 100644
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -3952,6 +5378,9 @@ _int_malloc (mstate av, size_t bytes)
+@@ -3952,6 +5448,9 @@ _int_malloc (mstate av, size_t bytes)
                /* unlink */
                unlink_chunk (av, victim);
  
@@ -1800,7 +1880,7 @@ index fe570d56..7d371abd 100644
                /* Exhaust */
                if (remainder_size < MINSIZE)
                  {
-@@ -4020,6 +5449,10 @@ _int_malloc (mstate av, size_t bytes)
+@@ -4020,6 +5519,10 @@ _int_malloc (mstate av, size_t bytes)
  
        if ((unsigned long) (size) >= (unsigned long) (nb + MINSIZE))
          {
@@ -1811,7 +1891,7 @@ index fe570d56..7d371abd 100644
            remainder_size = size - nb;
            remainder = chunk_at_offset (victim, nb);
            av->top = remainder;
-@@ -4128,9 +5561,11 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
+@@ -4128,9 +5631,11 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
    free_perturb (chunk2mem(p), size - CHUNK_HDR_SZ);
  
    /* Consolidate backward.  */
@@ -1823,7 +1903,7 @@ index fe570d56..7d371abd 100644
        size += prevsize;
        p = chunk_at_offset(p, -((long) prevsize));
        if (__glibc_unlikely (chunksize(p) != prevsize))
-@@ -4139,8 +5574,15 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
+@@ -4139,8 +5644,15 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
      }
  
    /* Write the chunk header, maybe after merging with the following chunk.  */
@@ -1839,7 +1919,7 @@ index fe570d56..7d371abd 100644
  }
  
  /* Create a chunk at P of SIZE bytes, with SIZE potentially increased
-@@ -4219,6 +5661,46 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
+@@ -4219,6 +5731,46 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
    return size;
  }
  
@@ -1886,7 +1966,7 @@ index fe570d56..7d371abd 100644
  /* If the total unused topmost memory exceeds trim threshold, ask malloc_trim
     to reduce top.  */
  static void
-@@ -4269,6 +5751,12 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4269,6 +5821,12 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
    mchunkptr        remainder;       /* extra space at end of newp */
    unsigned long    remainder_size;  /* its size */
  
@@ -1899,7 +1979,7 @@ index fe570d56..7d371abd 100644
    /* oldmem size */
    if (__glibc_unlikely (chunksize_nomask (oldp) <= CHUNK_HDR_SZ
                          || oldsize >= av->system_mem
-@@ -4300,6 +5788,10 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4300,6 +5858,10 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
            (unsigned long) (newsize = oldsize + nextsize) >=
            (unsigned long) (nb + MINSIZE))
          {
@@ -1910,7 +1990,7 @@ index fe570d56..7d371abd 100644
            set_head_size (oldp, nb | (av != &main_arena ? NON_MAIN_ARENA : 0));
            av->top = chunk_at_offset (oldp, nb);
            set_head (av->top, (newsize - nb) | PREV_INUSE);
-@@ -4315,6 +5807,16 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4315,6 +5877,16 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
          {
            newp = oldp;
            unlink_chunk (av, next);
@@ -1927,7 +2007,7 @@ index fe570d56..7d371abd 100644
          }
  
        /* allocate, copy, free */
-@@ -4365,7 +5867,21 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
+@@ -4365,7 +5937,21 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
                  (av != &main_arena ? NON_MAIN_ARENA : 0));
        /* Mark remainder as inuse so free() won't complain */
        set_inuse_bit_at_offset (remainder, remainder_size);
@@ -1949,7 +2029,7 @@ index fe570d56..7d371abd 100644
      }
  
    check_inuse_chunk (av, newp);
-@@ -4394,7 +5910,14 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
+@@ -4394,7 +5980,14 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
       power of 2, so it tops out at (PTRDIFF_MAX >> 1) + 1, leaving plenty of
       space to add MINSIZE and whatever checked_request2size adds to BYTES to
       get NB.  Consequently, total below also does not overflow.  */
@@ -1964,7 +2044,7 @@ index fe570d56..7d371abd 100644
  
    if (m == NULL)
      return NULL;
-@@ -4434,11 +5957,20 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
+@@ -4434,11 +6027,20 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
        mchunkptr nextchunk = chunk_at_offset (p, size);
        mchunkptr remainder = chunk_at_offset (p, nb);
        set_head_size (p, nb);
@@ -1986,7 +2066,7 @@ index fe570d56..7d371abd 100644
    check_inuse_chunk (av, p);
    return chunk2mem (p);
  }
-@@ -4497,15 +6029,29 @@ mtrim (mstate av, size_t pad)
+@@ -4497,15 +6099,29 @@ mtrim (mstate av, size_t pad)
          mbinptr bin = bin_at (av, i);
  
          /* A failed madvise counts as well, since it may have returned
@@ -2021,7 +2101,7 @@ index fe570d56..7d371abd 100644
  
  #else
    return result;
-@@ -4812,6 +6358,14 @@ do_set_mxfast (size_t value)
+@@ -4812,6 +6428,14 @@ do_set_mxfast (size_t value)
    return 1;
  }
  
