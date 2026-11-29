@@ -41,6 +41,17 @@ results.
 
 ## Use
 
+On Ubuntu 22.04, 24.04, 26.04 and 26.10, for x86_64 and arm64, install
+it from the [PPA](https://launchpad.net/~denny0707/+archive/ubuntu/hymalloc):
+
+```sh
+sudo add-apt-repository ppa:denny0707/hymalloc
+sudo apt install libhymalloc0
+LD_PRELOAD=/usr/lib/$(uname -m)-linux-gnu/libhymalloc.so.0 ./program
+```
+
+Or build it from the source:
+
 ```sh
 make
 LD_PRELOAD=$PWD/libhymalloc.so ./program
