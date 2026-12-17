@@ -48,6 +48,7 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <malloc.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -142,17 +143,22 @@ read_rss (void)
   char buf[128];
   int fd = open ("/proc/self/statm", O_RDONLY);
   if (fd < 0)
-    return 0;
+    goto failed;
   ssize_t n = read (fd, buf, sizeof buf - 1);
   close (fd);
   if (n <= 0)
-    return 0;
+    goto failed;
   buf[n] = '\0';
 
   unsigned long size, resident;
-  if (sscanf (buf, "%lu %lu", &size, &resident) != 2)
-    return 0;
-  return resident * sysconf (_SC_PAGESIZE);
+  long ps = sysconf (_SC_PAGESIZE);
+  if (sscanf (buf, "%lu %lu", &size, &resident) != 2 || ps <= 0 || !resident)
+    goto failed;
+  return resident * ps;
+
+failed:
+  fprintf (stderr, "cannot measure RSS from /proc/self/statm\n");
+  exit (1);
 }
 
 static void *
@@ -192,7 +198,11 @@ static long
 minor_faults (void)
 {
   struct rusage ru;
-  getrusage (RUSAGE_SELF, &ru);
+  if (getrusage (RUSAGE_SELF, &ru) != 0)
+    {
+      perror ("getrusage");
+      exit (1);
+    }
   return ru.ru_minflt;
 }
 
@@ -266,6 +276,10 @@ main (int argc, char **argv)
         return 2;
       }
 
+  if (working_mb == 0 || working_mb > (SIZE_MAX >> 20)
+      || peak_mb > (SIZE_MAX >> 20) || cycles <= 0
+      || !isfinite (steady_s) || steady_s <= 0)
+    return 2;
   size_t avg = (MIN_SIZE + MAX_SIZE) / 4;
   size_t npeak = (peak_mb << 20) / avg;
   size_t nwork = (working_mb << 20) / avg;
@@ -359,10 +373,13 @@ main (int argc, char **argv)
       end_rss_sum += rss_end;
       unsigned long samples = (atomic_load (&steady_rss_samples)
                                - rss_samples0);
-      double rss_mean = (samples
-                         ? (double) (atomic_load (&steady_rss_sum)
-                                     - rss_sum0) / samples
-                         : 0);
+      if (samples == 0)
+        {
+          fprintf (stderr, "no RSS samples in cycle %d\n", c);
+          return 1;
+        }
+      double rss_mean = (double) (atomic_load (&steady_rss_sum)
+                                  - rss_sum0) / samples;
       fprintf (stderr, "cycle,%s,%d,%.3f,%ld,%.0f,%.1f,%.1f,%ld\n", label,
                c, peak_time, peak_faults, (steady_ops - ops0) / cycle_time,
                rss_mean / (1 << 20), (double) rss_end / (1 << 20), faults);
@@ -375,14 +392,12 @@ main (int argc, char **argv)
   pthread_join (thr, NULL);
 
   unsigned long samples = atomic_load (&steady_rss_samples);
-  double steady_rss = (samples
-                       ? (double) atomic_load (&steady_rss_sum) / samples
-                       : 0);
+  double steady_rss = (double) atomic_load (&steady_rss_sum) / samples;
   printf ("%s,%.3f,%.0f,%.1f,%.1f,%.1f,%ld,%.2f,%.2f,%.1f\n", label, total,
           steady_ops / steady_time, steady_rss / (1 << 20),
           end_rss_sum / cycles / (1 << 20),
           (double) atomic_load (&max_rss) / (1 << 20),
           minor_faults () - faults_start, lat_quantile (0.99),
           lat_quantile (0.999), lat_max / 1000.0);
-  return 0;
+  return fflush (stdout) != 0 || ferror (stdout);
 }

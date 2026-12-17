@@ -28,9 +28,11 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <malloc.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,16 +96,21 @@ read_rss (void)
   char buf[128];
   int fd = open ("/proc/self/statm", O_RDONLY);
   if (fd < 0)
-    return 0;
+    goto failed;
   ssize_t n = read (fd, buf, sizeof buf - 1);
   close (fd);
   if (n <= 0)
-    return 0;
+    goto failed;
   buf[n] = '\0';
   unsigned long size, resident;
-  if (sscanf (buf, "%lu %lu", &size, &resident) != 2)
-    return 0;
-  return resident * sysconf (_SC_PAGESIZE);
+  long ps = sysconf (_SC_PAGESIZE);
+  if (sscanf (buf, "%lu %lu", &size, &resident) != 2 || ps <= 0 || !resident)
+    goto failed;
+  return resident * ps;
+
+failed:
+  fprintf (stderr, "cannot measure RSS from /proc/self/statm\n");
+  exit (1);
 }
 
 static size_t
@@ -151,7 +158,8 @@ worker (void *arg)
 	peak[i] = NULL;
       }
 
-  pthread_barrier_wait (&barrier);
+  pthread_barrier_wait (&barrier);  /* Peaks finished.  */
+  pthread_barrier_wait (&barrier);  /* Main has read the initial counters.  */
   unsigned long ops = 0;
   while (!atomic_load_explicit (&stop, memory_order_relaxed))
     {
@@ -167,6 +175,8 @@ worker (void *arg)
       ops += 16;
     }
   atomic_fetch_add (&total_ops, ops);
+  pthread_barrier_wait (&barrier);  /* Finish the last batch of 16.  */
+  pthread_barrier_wait (&barrier);  /* Keep objects live for the final RSS.  */
 
   for (size_t i = 0; i < nwork; i++)
     free (work[i]);
@@ -238,10 +248,13 @@ main (int argc, char **argv)
 		 argv[0]);
 	return 2;
       }
-  if (nthreads < 1 || nthreads > MAX_THREADS)
+  if (nthreads < 1 || nthreads > MAX_THREADS || working_mb == 0
+      || working_mb > (SIZE_MAX >> 20) || peak_mb > (SIZE_MAX >> 20)
+      || !isfinite (steady_s) || steady_s <= 0)
     return 2;
 
-  pthread_barrier_init (&barrier, NULL, nthreads + 1);
+  if (pthread_barrier_init (&barrier, NULL, nthreads + 1) != 0)
+    return 1;
   pthread_t t[MAX_THREADS], s, tr;
   for (long i = 0; i < nthreads; i++)
     if (pthread_create (&t[i], NULL, worker, (void *) i) != 0)
@@ -261,16 +274,27 @@ main (int argc, char **argv)
   pthread_barrier_wait (&barrier);
   long start = now_ns ();
   struct rusage ru0;
-  getrusage (RUSAGE_SELF, &ru0);
+  if (getrusage (RUSAGE_SELF, &ru0) != 0)
+    {
+      perror ("getrusage");
+      return 1;
+    }
   atomic_store (&in_steady, true);
+  pthread_barrier_wait (&barrier);
   nanosleep (&(struct timespec) { (time_t) steady_s,
 	(long) ((steady_s - (time_t) steady_s) * 1e9) }, NULL);
-  unsigned long end_rss = read_rss ();
   atomic_store (&in_steady, false);
   atomic_store (&stop, true);
+  pthread_barrier_wait (&barrier);
   double elapsed = (now_ns () - start) / 1e9;
   struct rusage ru1;
-  getrusage (RUSAGE_SELF, &ru1);
+  if (getrusage (RUSAGE_SELF, &ru1) != 0)
+    {
+      perror ("getrusage");
+      return 1;
+    }
+  unsigned long end_rss = read_rss ();
+  pthread_barrier_wait (&barrier);
 
   for (int i = 0; i < nthreads; i++)
     pthread_join (t[i], NULL);
@@ -321,10 +345,15 @@ main (int argc, char **argv)
     }
 
   unsigned long samples = atomic_load (&rss_samples);
+  if (samples == 0 || count == 0)
+    {
+      fprintf (stderr, "no RSS or latency samples in the steady phase\n");
+      return 1;
+    }
   printf ("%s,%d,%.0f,%.1f,%.1f,%ld,%.2f,%.2f,%.1f,%lu,%.2f\n", label,
 	  nthreads, atomic_load (&total_ops) / elapsed,
-	  samples ? atomic_load (&rss_sum) / (double) samples / (1 << 20) : 0,
+	  atomic_load (&rss_sum) / (double) samples / (1 << 20),
 	  end_rss / (double) (1 << 20), ru1.ru_minflt - ru0.ru_minflt,
 	  res[0], res[1], maxd / 1000.0, trims, trim_max_ns / 1e6);
-  return 0;
+  return fflush (stdout) != 0 || ferror (stdout);
 }

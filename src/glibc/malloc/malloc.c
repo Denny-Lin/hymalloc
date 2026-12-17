@@ -1561,10 +1561,11 @@ unlink_chunk (mstate av, mchunkptr p)
    2^I to 2^(I+1) - 1 milliseconds, bucket 0 also counts shorter times
    and the last bucket also counts longer times.  At the end of each
    window of TRIM_WINDOW milliseconds, the arena picks the shortest
-   delay of 2^I milliseconds for which the time spent releasing pages
-   plus the time to fault the reused pages in again would have stayed
-   within the budget set by the tunable.  Older windows count half as
-   much as newer ones, so the arena follows changes in the program.
+   delay which fits the fault budget, then considers the next delay
+   if most of the predicted faults would be avoided by waiting that
+   long.  Search and release costs are paid separately from the same
+   credit.  Older windows count half as much as newer ones, so the
+   arena follows changes in the program.
 
    The time to fault in a released page depends on the system and on
    what the program does: faults that come one after another, as when
@@ -1600,8 +1601,7 @@ unlink_chunk (mstate av, mchunkptr p)
 #define TRIM_DELAY_MAX    (1U << (TRIM_BUCKETS - 1))
 #define TRIM_DELAY_NEVER  UINT32_MAX
 #define TRIM_WINDOW       1000
-/* Longest time that a window or an attempt to release pages counts
-   for, in milliseconds.  */
+/* Longest time a window counts for, in milliseconds.  */
 #define TRIM_PAUSE_MAX    (2 * TRIM_WINDOW)
 /* Largest number of pages to time for one measurement of the fault
    cost.  The first faults after the program has been idle cost several
@@ -1632,11 +1632,11 @@ unlink_chunk (mstate av, mchunkptr p)
    released pages have been used again in a window, see
    trim_should_sample.  */
 #define TRIM_SAMPLE_AFTER (4 * TRIM_FAULT_PAGES)
-/* One attempt to release pages starts no release once it has spent the
-   budget of this many milliseconds, 1 ms with a budget of 1%.  It holds
-   the arena lock for about that long, plus the madvise of one chunk,
-   which is not split (see TRIM_MIN_SIZE).  */
+/* Use up to this many milliseconds of credit per scan, capped at one
+   millisecond of work.  The last chunk is released whole and can take
+   the scan past that limit.  */
 #define TRIM_ATTEMPT_MS   100
+#define TRIM_SCAN_NS      1000000ULL
 
 /*
    NONCONTIGUOUS_BIT indicates that MORECORE does not return contiguous
@@ -1746,6 +1746,13 @@ struct malloc_state
   bool trim_no_count;
   bool trim_held_released;
   bool trim_held_top;
+  /* Whether the arena took unreleased pages since the last check,
+     and whether any were free before this window.  trim_resume_until
+     is the time to resume scanning in ms from trim_window_start,
+     or zero when no scan is deferred.  */
+  bool trim_took_pages;
+  bool trim_took_old_pages;
+  uint16_t trim_resume_until;
   uint64_t trim_held_freed;
   uintptr_t trim_held_from;
   uintptr_t trim_held_to;
@@ -2397,6 +2404,15 @@ trim_count_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
 {
   const size_t ps = GLRO (dl_pagesize);
 
+  /* Include temporary allocations for alignment here.  Splitting
+     off the excess can itself trigger the next release check.  */
+  if (!released && end > first)
+    {
+      av->trim_took_pages = true;
+      if (freed < av->trim_window_start)
+	av->trim_took_old_pages = true;
+    }
+
   if (av->trim_no_count)
     {
       av->trim_held_freed = freed;
@@ -2849,24 +2865,25 @@ trim_update_delay (mstate av, uint64_t now)
 	 a peak, which is not used again, made the delay longer, and the
 	 arena stopped releasing for a few windows after each peak.
 
-	 With a large budget, this chooses short delays where memory is
-	 used again soon: in peak-then-steady with 5%, the delay was 4 ms
-	 and the program had 3.0 to 4.3 million page faults, against 0.9
-	 million with malloc_trim every second.  Charging each page that is
-	 used again its share of the release as well cut that to 2.1 to 2.8
-	 million, and the 99.9th percentile of the latency from 12 to 9 us,
-	 but with 1% the steady phase then kept 177 to 182 MB instead of 158
-	 to 160 MB, so it is not done.  */
+	 If waiting one bucket longer would avoid more faults than
+	 would remain, prefer that delay.  For example, when most
+	 reuse is just past the cutoff, doubling the delay avoids
+	 releasing the working set.  The cutoff follows this arena's
+	 reuse times and fault cost.  */
       uint64_t budget = (av->trim_past_window_time * 1000
 			 * mp_.trim_overhead);
       uint32_t delay = TRIM_DELAY_NEVER;
+      uint64_t pages = budget / fault;
       uint64_t reused = 0;
       for (int i = TRIM_BUCKETS - 1; i >= 0; i--)
 	{
 	  reused += av->trim_reused[i];
-	  if (reused * fault > budget)
+	  if (reused > pages)
 	    break;
 	  delay = 1U << i;
+	  if (delay < TRIM_DELAY_MAX
+	      && av->trim_reused[i] > reused - av->trim_reused[i])
+	    delay *= 2;
 	}
 
       /* If the faults of this window alone cost more than its budget,
@@ -2973,18 +2990,16 @@ trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
   av->trim_reused[i] += pages;
   if (av->trim_held_released)
     {
-      uint32_t skip = trim_should_sample (av, now, pages);
       av->trim_refaulted += pages;
       if (now - freed >= av->trim_delay)
 	av->trim_refaulted_late += pages;
-      /* With perturb, _int_malloc has already filled P, and the sample
-	 below writes 0 to the first byte of up to TRIM_FAULT_PAGES of
-	 its pages after the fill; the measurement is also low, as those
-	 pages were written to already.  This needs a record that counts
-	 as released while perturb is on, which free does not make with
-	 perturb (see trim_record_released), so only perturb turned on
-	 after a release could reach it, and tests have not.  To change
-	 in the next version: no sample while perturb_byte is set.  */
+
+      /* _int_malloc has already touched the pages with the perturb
+	 fill.  Count those faults, but do not overwrite the fill or
+	 measure a second touch.  */
+      if (perturb_byte != 0)
+	return;
+      uint32_t skip = trim_should_sample (av, now, pages);
       if (skip != UINT32_MAX)
 	trim_sample_fault (av, p, start + (uintptr_t) skip * ps, end, now);
     }
@@ -3050,6 +3065,8 @@ trim_release_idle (mstate av)
       av->trim_next_bin = 1;
     }
 
+  bool paused = now >= av->trim_credit_time + TRIM_WINDOW;
+
   /* Earn the budget for the time since the last call.  This happens on
      every call, also while the delay is TRIM_DELAY_NEVER, when the
      probes are paid.  The whole time pays off what is owed, including the
@@ -3097,6 +3114,35 @@ trim_release_idle (mstate av)
   if (probe)
     trim_measure_fault (av);
 
+  /* Do not release a batch's pages as it starts reusing them after a
+     pause.  Wait for the time the arena needs to earn the fault cost
+     of TRIM_SAMPLE_AFTER pages.  Use the estimate from the probe above
+     if there was no estimate yet.  Allow at least one clock tick.
+
+     On further reuse of pages freed before this window, postpone the
+     scan for up to one attempt's worth of time, within the window.
+     An extended wait exceeds TRIM_ATTEMPT_MS.  Only that kind of
+     wait can be renewed after a second pause, so isolated requests
+     cannot keep renewing the initial wait.  */
+  if (av->trim_took_pages && paused
+      && (av->trim_resume_until == 0
+	  || av->trim_resume_until > TRIM_ATTEMPT_MS))
+    {
+      uint64_t cost = (uint64_t) av->trim_fault_cost * TRIM_SAMPLE_AFTER;
+      uint64_t rate = (uint64_t) mp_.trim_overhead * 1000;
+      av->trim_resume_until = MIN (TRIM_ATTEMPT_MS, 1 + cost / rate);
+    }
+  else if (av->trim_resume_until != 0)
+    {
+      uint64_t age = now - av->trim_window_start;
+      if (age >= av->trim_resume_until)
+	av->trim_resume_until = 0;
+      else if (av->trim_took_old_pages && age != 0)
+	av->trim_resume_until = MIN (TRIM_WINDOW, age + TRIM_ATTEMPT_MS);
+    }
+  av->trim_took_pages = false;
+  av->trim_took_old_pages = false;
+
   if (window_done)
     {
       trim_flush_reused (av, now);
@@ -3121,13 +3167,13 @@ trim_release_idle (mstate av)
      also makes sure that the allowance below is not zero.  */
   uint64_t elapsed = now - av->trim_last_release;
   uint64_t interval = MAX (av->trim_delay / 2, av->trim_search_wait);
-  if (av->trim_delay == TRIM_DELAY_NEVER || elapsed < MAX (interval, 1))
+  if (av->trim_resume_until != 0 || av->trim_delay == TRIM_DELAY_NEVER
+      || elapsed < MAX (interval, 1))
     return;
 
-  /* Earn the budget for the time since the last attempt, and spend at
-     most the budget of TRIM_ATTEMPT_MS in this one.  The time to look
-     for idle chunks counts as well as the time in madvise, and the arena
-     lock is held for about that long.
+  /* Spend at most the budget of TRIM_ATTEMPT_MS or TRIM_SCAN_NS,
+     whichever is smaller, before starting another madvise.  This
+     includes the time spent looking for idle chunks under the lock.
 
      Memory freed after a peak is released with the budget that the
      arena saved before, so that it goes back within a few seconds
@@ -3143,6 +3189,7 @@ trim_release_idle (mstate av)
   uint64_t allowance = MIN ((uint64_t) av->trim_credit,
 			    (uint64_t) TRIM_ATTEMPT_MS * 1000
 			    * mp_.trim_overhead);
+  allowance = MIN (allowance, TRIM_SCAN_NS);
   uint64_t start;
   uint64_t spent = 0;
   uint64_t madvise_time = 0;
@@ -3158,12 +3205,9 @@ trim_release_idle (mstate av)
      more, going on from where the last attempt stopped.  If the
      allowance runs out before the end of a bin, the next attempt looks
      at the same bin again, from its other end, and the one after that
-     at the next bin.  Because of trim_search_wait, an allowance is at
-     least four times the time spent looking, or the allowance for
-     TRIM_PAUSE_MAX if that is less.  A chunk in the middle of a bin
-     whose ends both hold more chunks than that can look at is only found
-     once the bin changes; looking through the whole bin each time would
-     take longer than the budget allows.  */
+     at the next bin.  A chunk in the middle of a bin whose ends both
+     take longer to scan than the allowance may have to wait until the
+     bin changes.  */
   const int first = largebin_index (TRIM_MIN_SIZE);
   for (int n = NBINS - first + 1; n > 0 && spent < allowance; n--)
     {
@@ -3223,6 +3267,14 @@ trim_release_idle (mstate av)
       av->trim_next_bin = trim_next_bin (av->trim_next_bin, first);
     }
 
+  /* A long scan may span several clock ticks.  Wait from its end so
+     the next free in the same burst does not immediately start another.  */
+  if (madvise_time != 0)
+    {
+      uint64_t done;
+      if (trim_now (&done) && done > now)
+        av->trim_last_release = done;
+    }
   av->trim_release_time += spent;
   av->trim_credit -= spent;
 

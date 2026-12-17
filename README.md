@@ -1,152 +1,132 @@
 # hymalloc
 
-A glibc-based malloc replacement for Linux that learns when to return
-freed heap pages to the system.
-
-hymalloc targets the high RSS that stays after `free()`, as an
-alternative to calling `malloc_trim()` on a timer. Load it with
-`LD_PRELOAD`: each arena learns how long freed memory stays unused, and
-releases it at a cost that targets a share of the run time, 1% per
-arena by default.
+hymalloc is a glibc-based `malloc` for Linux. It learns how soon your
+program reuses freed memory and returns idle pages to the system.
+Try it with `LD_PRELOAD` without changing your code.
 
 ## Performance
 
-In these tests, with the default 1% budget, the program used 85%
-less memory than with the system glibc while working after a peak, at
-the same speed, and less than with `malloc_trim` each second; its
-slowest free and malloc took 1.6 ms, against 21.7 ms. While idle after
-longer work, it kept 2.2% of the freed memory resident, against 33%.
+After a peak, **v0.3.0-rc.1** at its default 1% budget used 75% less
+memory than system glibc and handled 2.6% fewer pairs per second.
+With eight threads, its p99.9 latency was higher than glibc's.
 
-| Allocator | RSS after a peak | Slowest free and malloc after a peak | Speed after a peak | RSS with 8 threads | p99.9 with 8 threads | Freed memory resident while idle after longer work |
+| Allocator | RSS after peak | Slowest pair | Pairs/s | RSS, 8 threads | p99.9, 8 threads | Idle pages resident |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| System glibc 2.39 | 1015 MiB | 1.7 ms | 1144k/s | 1941 MiB | 28.0 µs | 100% |
-| System glibc, `malloc_trim` each second | 163 MiB | 21.7 ms | 1146k/s | 348 MiB | 28.3 µs | 33% |
-| **hymalloc, 1% (default)** | **153 MiB** | **1.6 ms** | **1147k/s** | **344 MiB** | **29.3 µs** | **2.2% (1.3–31% across 12 runs)** |
-| hymalloc, 5% | 141 MiB | 5.0 ms | 1108k/s | 333 MiB | 42.2 µs | 1.1% |
-| System glibc, `MALLOC_MMAP_THRESHOLD_=65536` | 837 MiB | 1.1 ms | 1150k/s | 1038 MiB | 27.5 µs | 0% |
-| jemalloc 5.3 | 453 MiB | 0.7 ms | 942k/s | 914 MiB | 27.9 µs | 100% |
-| mimalloc 3.7, `MIMALLOC_PURGE_DELAY=0` | 385 MiB | 0.8 ms | 531k/s | 714 MiB | 43.8 µs | 0% |
-| tcmalloc (gperftools 2.15, minimal) | 1083 MiB | 0.7 ms | 1306k/s | 1908 MiB | 29.0 µs | 100% |
+| glibc 2.39 | 1015.8 MiB | 1.6 ms | 1063k | 744.0 MiB | 12.4 µs | 100.0% |
+| glibc, `malloc_trim` every second | 284.0 MiB | 17.5 ms | 1051k | 262.7 MiB | 15.7 µs | 47.5% |
+| **hymalloc 1% (default)** | **251.5 MiB** | **4.7 ms** | **1035k** | **256.2 MiB** | **22.4 µs** | **11.6%** |
+| hymalloc 5% | 210.6 MiB | 1.6 ms | 1043k | 253.9 MiB | 19.3 µs | 1.6% |
+| glibc, 64 KiB mmap threshold | 782.6 MiB | 1.2 ms | 1071k | 397.1 MiB | 11.7 µs | 0.0% |
+| jemalloc 5.3.0 | 845.3 MiB | 0.7 ms | 1149k | 736.3 MiB | 12.3 µs | 100.0% |
+| mimalloc 3.7.1 | 1035.5 MiB | 5.4 ms | 1111k | 627.2 MiB | 11.7 µs | 100.0% |
+| mimalloc 3.7.1, immediate purge | 393.1 MiB | 2.4 ms | 502k | 286.5 MiB | 25.1 µs | 0.0% |
+| TCMalloc (gperftools 2.15, minimal) | 1080.3 MiB | 2.7 ms | 1197k | 730.0 MiB | 13.4 µs | 100.0% |
 
-hymalloc's default is in bold. Lower is better in every column except
-speed. Apple M5, Docker Linux VM (aarch64), Ubuntu 24.04. All columns
-but the last are medians of three runs, two with 8 threads, made
-together. In the last column, `malloc_trim` each second and hymalloc
-come from 12 later rounds made together, and the other allocators from
-two rounds of the first runs; each value is the median over all 1.5 s
-waits, 72 in the 12 rounds, and 1.3–31% is the range of the medians of
-the rounds.
-[BENCHMARKS.md](BENCHMARKS.md) describes the tests and gives more
-results.
+Ubuntu 24.04, ARM64, Docker on Apple M5. Each pair frees a block,
+allocates another and writes to it. The first three metrics are medians
+of three runs. The slowest pair at 1% ranged from 3.6 to **52.7 ms**.
+The eight-thread columns use two runs. The last column is the median
+share of freed pages still resident during six 1.5 s waits.
+
+[Results, workloads and limits](BENCHMARKS.md) · [All 63 runs](bench/results/v0.3.0-rc.1.csv)
 
 ## Use
 
-On Ubuntu 22.04, 24.04, 26.04 and 26.10, for x86_64 and arm64, install
-it from the [PPA](https://launchpad.net/~denny0707/+archive/ubuntu/hymalloc):
+The [release archives](https://github.com/Denny-Lin/hymalloc/releases)
+require Linux with glibc 2.34 or later. For ARM64, replace `x64` with
+`arm64` in both commands.
+
+```sh
+tar xzf hymalloc-v0.3.0-rc.1-linux-x64.tar.gz
+LD_PRELOAD="$PWD/hymalloc-v0.3.0-rc.1-linux-x64/lib/libhymalloc.so" ./program
+```
+
+Keep calling `free` as usual. Use a library path without spaces or
+colons. Add `HYMALLOC_VERBOSE=1` before the command to check the
+loaded version and budget.
+
+### Ubuntu packages
+
+The [PPA](https://launchpad.net/~denny0707/+archive/ubuntu/hymalloc)
+provides stable packages for Ubuntu 22.04, 24.04, 26.04 and 26.10 on
+amd64 and arm64. Use the archive above to try this release candidate.
 
 ```sh
 sudo add-apt-repository ppa:denny0707/hymalloc
+sudo apt update
 sudo apt install libhymalloc0
+dpkg-query -W libhymalloc0
 LD_PRELOAD=/usr/lib/$(uname -m)-linux-gnu/libhymalloc.so.0 ./program
 ```
 
-Or build it from the source:
+### From source
+
+In a [source checkout](https://github.com/Denny-Lin/hymalloc), run
 
 ```sh
 make
-LD_PRELOAD=$PWD/libhymalloc.so ./program
+make check
+LD_PRELOAD="$PWD/libhymalloc.so" ./program
 ```
 
-Run this from the top of the repository, whose path must not contain
-spaces or colons, as `LD_PRELOAD` splits on them. After `make install`,
-which installs the library in `/usr/local/lib`, a program can also be
-linked with `-lhymalloc`.
+Running `./libhymalloc.so` prints the version. `make install` installs
+the library in `/usr/local/lib` by default. You can also link a program
+with `-lhymalloc`.
 
-The default budget is a target of 1% of the run time for each arena.
-`glibc.malloc.trim_overhead` sets
-it in tenths of a percent: `GLIBC_TUNABLES=glibc.malloc.trim_overhead=50`
-is 5%, and 0 turns the release off. These glibc tunables and
-variables work as in glibc: `top_pad`, `perturb`, `mmap_threshold`,
+## Configuration
+
+Each arena targets 1% of elapsed time for scanning, returning pages and
+the estimated cost of faulting them back in. The delay adapts to the
+workload. You choose the budget with `glibc.malloc.trim_overhead` in
+tenths of a percent. The default is `10`. Use `50` for 5% or `0` to
+disable automatic release of idle pages.
+
+```sh
+GLIBC_TUNABLES=glibc.malloc.trim_overhead=50 LD_PRELOAD="$PWD/lib/libhymalloc.so" ./program
+```
+
+Run this example from the extracted release directory. hymalloc also
+accepts the glibc malloc tunables `top_pad`, `perturb`, `mmap_threshold`,
 `trim_threshold`, `mmap_max`, `arena_max`, `arena_test`, `tcache_max`,
-`tcache_count` and `hugetlb`, and the `MALLOC_*` variables of the
-first seven. `MALLOC_CHECK_` and `glibc.malloc.check` are not
-supported.
-
-`HYMALLOC_VERBOSE=1` prints one line when malloc is set up in a program
-that uses the library, and `./libhymalloc.so` prints its version.
-`make check` runs the tests.
-
-hymalloc needs Linux and glibc 2.34 or later. The tests pass on
-x86_64 with Ubuntu 24.04, and on aarch64 with Ubuntu 24.04, Ubuntu
-22.04 and Debian 12.
+`tcache_count` and `hugetlb`, plus the environment aliases for the first
+seven. `MALLOC_CHECK_` and `glibc.malloc.check` are unsupported.
 
 ## How it works
 
-- A free chunk of 64 KiB or more records when it became free.
-- When such memory is allocated again, the arena counts its pages and
-  how long they had been free.
-- At most once a second, when a large chunk is freed, the arena picks
-  the shortest delay at which the page faults on memory used again
-  would have cost no more than the budget.
-  The cost of a page fault is measured, not assumed.
-- The arena earns the budget as time passes and saves what it does not
-  spend for up to 10 s. Releasing pages and the page faults are paid
-  from it, so memory freed after a peak usually goes back within a few
-  seconds.
-- When a large chunk is freed, chunks that have been free for longer
-  than the delay have their whole pages released with `MADV_DONTNEED`,
-  as `malloc_trim` does.
-
-The budget is a target for each arena, not a hard limit: one release
-can take longer than what is left of it, and page faults are only
-counted after they have happened.
+- Free chunks of at least 64 KiB record when they became available.
+  Each arena tracks how long pages stayed free before reuse.
+- About once a second during activity, the arena chooses a delay from
+  its reuse history and measured page fault cost. It can wait twice as
+  long if that would avoid most of the predicted faults.
+- After a pause, an arena can give the program time to reuse a batch
+  before scanning again. Continued reuse can extend that wait within
+  the one-second window.
+- A large `free` can return whole pages with `MADV_DONTNEED`. Unused
+  budget can accumulate for up to ten seconds. An explicit
+  `malloc_trim` bypasses the wait.
 
 ## Limits
 
-- Memory is released inside `free`. A program that stops freeing
-  memory keeps it until its next large `free` or `malloc_trim`.
-- The budget is per arena. It does not cover recording when chunks
-  became free, nor costs to other threads, such as TLB flushes.
-- hymalloc does not make allocation faster than glibc. With 5%, the
-  page faults made the program about 3% slower after a peak.
-- The arena learns from what the program did before. When memory that
-  was used again every few hundred milliseconds starts to stay idle for
-  longer, the first one or two waits still keep most of it: after
-  longer work, with 1%, 11 of 12 rounds kept less resident than
-  `malloc_trim` each second, and one kept more, 31% against 18%.
-- With 5%, memory used again a few milliseconds after it became free
-  is still released, which costs more page faults than `malloc_trim`
-  each second.
-- Preload the library or link with it; it cannot be loaded with
-  `dlopen`.
-- In a program with several threads, `fork` can rarely hang. The
-  library locks malloc in a fork handler, before glibc takes some locks
-  of its own in `fork`; if another thread holds one of those and
-  allocates at that moment, for instance while it calls `popen` or
-  `pthread_atfork`, the two wait for each other. The lock of the stdio
-  stream list, the case of glibc bug 19431, is taken first and does not
-  hang. jemalloc and the tcmalloc of gperftools lock the same way.
-  glibc locks its own malloc last, so the change as part of glibc, on
-  the `glibc` branch, does not have this limit.
+- No background thread runs a timer. If large frees stop, pages can
+  stay resident until a later large `free` or `malloc_trim`.
+- A workload change can take several cycles to learn. If the program
+  reuses pages before the delay expires, the arena may get few fresh
+  fault samples.
+- The budget is a target per arena. Bookkeeping and effects on other
+  threads can add work. A scan aims for at most 1 ms under the lock,
+  but a single `madvise` can run longer. Reusing released pages costs
+  page faults.
+- Preload the library at startup or link against it. Loading it later
+  with `dlopen` is unsupported.
+- In a multithreaded process, `fork` can deadlock if another thread
+  allocates while holding a glibc lock that `fork` also needs. The
+  standalone library takes the arena locks in a fork handler.
 
-## Contact
+## Source and license
 
-Questions and bug reports are welcome in
-[GitHub issues](https://github.com/Denny-Lin/hymalloc/issues).
+`src/glibc` contains the allocator from glibc 2.44 with the idle page
+release changes. `src/compat` and `src/hymalloc.c` let it run as a
+separate library. The [glibc branch](https://github.com/Denny-Lin/hymalloc/tree/glibc)
+contains the patch series for glibc.
 
-## Files
-
-- `src/glibc`: the malloc of glibc 2.44 with the patches of the `glibc`
-  branch, copied by `scripts/sync-glibc.sh`.
-- `src/compat`, `src/hymalloc.c`: what these files need from the rest
-  of glibc, and the setup that glibc does outside malloc.
-- `tests`, `bench`, `scripts`: tests, benchmarks and the scripts that
-  run them.
-- `BENCHMARKS.md`: the tests behind the table above, and more results.
-
-The `glibc` branch holds the same change as patches for glibc 2.44.
-
-## License
-
-LGPL-2.1-or-later, the same as glibc. See `AUTHORS` for who wrote the
-malloc of glibc.
+[Hungyu Lin](https://github.com/Denny-Lin) · [Report a bug](https://github.com/Denny-Lin/hymalloc/issues) · [Authors](AUTHORS) · [LGPL-2.1-or-later](LICENSE)

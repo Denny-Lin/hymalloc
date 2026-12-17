@@ -77,7 +77,7 @@ address_of (void *p)
 static inline void
 check_hymalloc (void)
 {
-  Dl_info info;
+  Dl_info info = { 0 };
   if (getenv ("HYMALLOC_TEST_ANY_MALLOC") != NULL)
     return;
   if (dladdr ((void *) malloc, &info) == 0 || info.dli_fname == NULL

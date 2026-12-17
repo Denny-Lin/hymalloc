@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 #
 # Print the medians of the output of compare.sh, after checking that
-# every run of every configuration in it ended with status 0, that the
+# every planned run produced results and ended with status 0, that the
 # hymalloc runs printed the banner of the right budget, and that the
 # learning-phases runs went through all three phases.
 #
@@ -16,62 +16,131 @@
 # learn to release and another not.
 
 import collections
+import math
 import statistics as st
 import sys
+from pathlib import Path
 
-lines = open(sys.argv[1]).read().split("\n")
-exitc, banner = {}, collections.Counter()
-P, M = collections.defaultdict(list), collections.defaultdict(list)
-L = collections.defaultdict(lambda: collections.defaultdict(list))
-phases = collections.defaultdict(set)
-configs = []
-for line in lines:
-    p = line.split(" ", 3)
-    if len(p) < 4 or not p[0].isdigit():
+
+def results(test, config, log, counted):
+    if not log:
+        raise ValueError("missing run")
+    exits = [line for line in log if line.startswith("exit ")]
+    if exits != ["exit 0"] or log[-1] != "exit 0":
+        raise ValueError("expected one final exit 0, got %s" % exits)
+    if any("cannot be preloaded" in line for line in log):
+        raise ValueError("preload failed")
+    banners = [line for line in log if line.startswith("hymalloc ")]
+    budget = {"hy1": "1.0%", "hy5": "5.0%"}.get(config)
+    if budget:
+        if len(banners) != 1 or not banners[0].endswith("release budget " + budget):
+            raise ValueError("missing, duplicate or wrong budget banner")
+    elif banners:
+        raise ValueError("unexpected hymalloc banner")
+
+    rows = [line.split(",") for line in log if line.startswith("run,")]
+    if counted:
+        totals = [line for line in log if line.startswith("results ")]
+        if totals != ["results %d" % len(rows)] or log[-2:-1] != totals:
+            raise ValueError("missing or incorrect result count")
+    single = test in ("p", "m")
+    if single and len(rows) != 1:
+        raise ValueError("expected one result, got %d" % len(rows))
+    samples = []
+    phases = []
+    cycles = collections.Counter()
+    for row in rows:
+        if len(row) != (11 if test == "m" else 10):
+            raise ValueError("invalid result column count")
+        numeric = row[1:] if single else row[2:]
+        values = [float(field) for field in numeric]
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("non-finite result")
+        if single:
+            # Duration or threads, operations/s, mean and end RSS, plus
+            # peak RSS for the single-threaded test.
+            if min(values[:4]) <= 0 or (test == "p" and values[4] <= 0):
+                raise ValueError("missing RSS, duration, threads or throughput")
+            if test == "m" and values[0] != 8:
+                raise ValueError("expected eight threads")
+            start = 6 if test == "p" else 5
+            p99, p999, longest = values[start:start + 3]
+            if min(values) < 0 or not p99 <= p999 <= longest + 0.05:
+                raise ValueError("negative metric or inconsistent latency")
+            return values
+        phase = row[1]
+        if not phases or phases[-1] != phase:
+            phases.append(phase)
+        if int(row[2]) != cycles[phase]:
+            raise ValueError("missing or duplicate cycle in " + phase)
+        cycles[phase] += 1
+        if values[2] <= 0:
+            raise ValueError("missing RSS before reuse")
+        resident = values[6]
+        if resident == -1:
+            continue  # mincore could not measure this cycle
+        if not 0 <= resident <= 100:
+            raise ValueError("invalid resident percentage")
+        if phase == "slow":
+            samples.append(resident)
+    if phases != ["fast1", "slow", "fast2"] or not samples:
+        raise ValueError("incorrect phases or no usable slow sample")
+    return samples
+
+
+logs = collections.defaultdict(list)
+configs = None
+for line in Path(sys.argv[1]).read_text().splitlines():
+    if line.startswith("configurations:"):
+        if configs is not None:
+            sys.exit("duplicate configuration list")
+        configs = line.split()[1:]
         continue
-    k = tuple(p[:3])
-    rest = p[3]
-    f = rest.split(",")
-    if k[2] not in configs:
-        configs.append(k[2])
-    if rest.startswith("exit "):
-        exitc[k] = int(rest[5:])
-    elif rest.startswith("hymalloc ") and "release budget" in rest:
-        if ("1.0%" if k[2] == "hy1" else "5.0%") in rest:
-            banner[k] += 1
-    elif k[1] == "p" and f[0] == "run" and len(f) == 10:
-        P[k[1:]].append([float(x) for x in f[1:]])
-    elif k[1] == "m" and f[0] == "run" and len(f) == 11:
-        M[k[1:]].append([float(x) for x in f[1:]])
-    elif k[1] in "la" and f[0] == "run" and len(f) == 10:
-        phases[k].add(f[1])
-        d = L[k[1:]]
-        if f[1] == "slow" and float(f[8]) >= 0:
-            d["res"].append(float(f[8]))
-            d["run" + k[0]].append(float(f[8]))
+    fields = line.split(" ", 3)
+    if len(fields) == 4 and fields[0].isdigit():
+        logs[tuple(fields[:3])].append(fields[3])
+
+required = {"libc", "trim-1s", "hy1", "hy5", "mmap64k"}
+counted = any(line.startswith("results ") for log in logs.values() for line in log)
+if configs is None:
+    if counted:
+        sys.exit("missing configuration list")
+    # Older compare.sh wrote the list only to stderr.
+    configs = list(dict.fromkeys(config for _, _, config in logs))
+    print("Legacy log: optional allocators inferred from the runs.", file=sys.stderr)
+if required - set(configs):
+    sys.exit("missing configurations: " + ", ".join(sorted(required - set(configs))))
+if len(set(configs)) != len(configs):
+    sys.exit("duplicate configuration")
 
 plan = []
 for i in ("1", "2", "3"):
-    plan += [(i, "p", c) for c in configs]
-    if i != "3":
-        plan += [(i, t, c) for c in configs for t in "lam"]
-# Not checked yet, to add in the next version: that each planned run
-# printed its result line, and that every configuration of compare.sh
-# is in the output.  A run that ended with status 0 and printed its
-# banner but no result passes, and a configuration missing from the
-# output is not planned, as configs come from the output.
+    tests = ("p",) if i == "3" else ("p", "l", "a", "m")
+    plan.extend((i, t, c) for t in tests for c in configs)
+unexpected = set(logs) - set(plan)
+if unexpected:
+    sys.exit("unexpected runs: %s" % sorted(unexpected))
+
+P, M = collections.defaultdict(list), collections.defaultdict(list)
+L = collections.defaultdict(lambda: collections.defaultdict(list))
 bad = []
-for k in plan:
-    why = []
-    if exitc.get(k) != 0:
-        why.append("exit %s" % exitc.get(k))
-    if k[2] in ("hy1", "hy5") and banner[k] != 1:
-        why.append("no banner")
-    if k[1] in "la" and {"fast1", "slow", "fast2"} - phases[k]:
-        why.append("missing phases")
-    if why:
-        bad.append((k, why))
+for key in plan:
+    i, test, config = key
+    try:
+        values = results(test, config, logs[key], counted)
+    except ValueError as error:
+        bad.append((key, str(error)))
+        continue
+    if test == "p":
+        P[test, config].append(values)
+    elif test == "m":
+        M[test, config].append(values)
+    else:
+        L[test, config]["res"].extend(values)
+        L[test, config]["run" + i] = values
 print("%d planned runs, %d bad %s" % (len(plan), len(bad), bad))
+if bad:
+    sys.exit(1)
 
 med = lambda v: st.median(v) if v else float("nan")
 col = lambda v, j: [x[j] for x in v]

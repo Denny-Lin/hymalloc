@@ -30,7 +30,7 @@
      release_ms,realloc_ms,resident_pct,free_ms
 
    release_ms is -1 if the blocks were not released before reuse, and
-   resident_pct is -1 if mincore could not look at any page.
+   released_pct and resident_pct are -1 if mincore could not look at any page.
    resident_pct is the mean share of the pages of the freed blocks that
    stayed resident during the wait, and free_ms the time spent in free
    and malloc_trim during the cycle, which includes the time to release
@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,16 +74,20 @@ rss_mb (void)
   char buf[128];
   int fd = open ("/proc/self/statm", O_RDONLY);
   if (fd < 0)
-    return 0;
+    goto failed;
   ssize_t n = read (fd, buf, sizeof buf - 1);
   close (fd);
   if (n <= 0)
-    return 0;
+    goto failed;
   buf[n] = '\0';
   unsigned long size, resident;
-  if (sscanf (buf, "%lu %lu", &size, &resident) != 2)
-    return 0;
+  if (sscanf (buf, "%lu %lu", &size, &resident) != 2 || !resident)
+    goto failed;
   return (double) resident * pagesize / (1 << 20);
+
+failed:
+  fprintf (stderr, "cannot measure RSS from /proc/self/statm\n");
+  exit (1);
 }
 
 static void *
@@ -193,7 +198,15 @@ main (int argc, char **argv)
         return 2;
       }
 
-  pagesize = sysconf (_SC_PAGESIZE);
+  if (!isfinite (phase_s) || phase_s <= 0
+      || !isfinite (fast_ms) || fast_ms <= 0
+      || !isfinite (slow_ms) || slow_ms <= 0 || trim_ms < 0)
+    return 2;
+
+  long ps = sysconf (_SC_PAGESIZE);
+  if (ps <= 0)
+    return 1;
+  pagesize = ps;
 
   /* A small allocation after each block keeps the blocks from merging
      with each other or with the top of the heap.  */
@@ -215,7 +228,8 @@ main (int argc, char **argv)
       double gap = ph == 1 ? slow_ms : fast_ms;
       double phase_end = now_ms () + phase_s * 1e3;
 
-      for (int cycle = 0; now_ms () < phase_end; cycle++)
+      int cycle;
+      for (cycle = 0; now_ms () < phase_end; cycle++)
         {
           free_time = 0;
           for (int i = 0; i < NBLOCKS; i++)
@@ -261,9 +275,15 @@ main (int argc, char **argv)
           double realloc_ms = now_ms () - t0;
 
           printf ("%s,%s,%d,%.3f,%.1f,%.1f,%.1f,%.2f,%.1f,%.3f\n", label,
-                  phases[ph], cycle, (t0 - start) / 1e3, rss, 100 - pct,
+                  phases[ph], cycle, (t0 - start) / 1e3, rss,
+                  samples ? 100 - pct : -1,
                   release_ms, realloc_ms, samples ? pct_sum / samples : -1,
                   free_time);
+        }
+      if (cycle == 0)
+        {
+          fprintf (stderr, "no cycles in phase %s\n", phases[ph]);
+          return 1;
         }
     }
 
@@ -272,5 +292,5 @@ main (int argc, char **argv)
   free (tick);
   for (int i = 0; i <= NBLOCKS; i++)
     free (guards[i]);
-  return 0;
+  return fflush (stdout) != 0 || ferror (stdout);
 }
