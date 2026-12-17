@@ -46,6 +46,7 @@
 #define LAT_BUCKETS 100000	/* 10 ns each, up to 1 ms.  */
 #define LAT_LOG_BUCKETS 27	/* Then [2^I ms, 2^(I+1) ms).  */
 
+static unsigned int first_seed = 12345u;
 static int nthreads = 8;
 static size_t peak_mb = 256, working_mb = 16;
 static double steady_s = 30;
@@ -138,7 +139,7 @@ static void *
 worker (void *arg)
 {
   int id = (int) (long) arg;
-  unsigned int seed = 12345u + 7919u * id;
+  unsigned int seed = first_seed + 7919u * id;
   size_t avg = (MIN_SIZE + MAX_SIZE) / 4;
   size_t npeak = (peak_mb << 20) / avg;
   size_t nwork = (working_mb << 20) / avg;
@@ -233,9 +234,10 @@ int
 main (int argc, char **argv)
 {
   int opt;
-  while ((opt = getopt (argc, argv, "n:p:w:s:t:l:")) != -1)
+  while ((opt = getopt (argc, argv, "n:p:w:s:t:l:r:")) != -1)
     switch (opt)
       {
+      case 'r': first_seed = strtoul (optarg, NULL, 0); break;
       case 'n': nthreads = atoi (optarg); break;
       case 'p': peak_mb = strtoul (optarg, NULL, 0); break;
       case 'w': working_mb = strtoul (optarg, NULL, 0); break;
@@ -243,7 +245,7 @@ main (int argc, char **argv)
       case 't': trim_ms = atoi (optarg); break;
       case 'l': label = optarg; break;
       default:
-	fprintf (stderr, "usage: %s [-n threads] [-p peak_mb] "
+	fprintf (stderr, "usage: %s [-r seed] [-n threads] [-p peak_mb] "
 		 "[-w working_mb] [-s steady_s] [-t trim_ms] [-l label]\n",
 		 argv[0]);
 	return 2;

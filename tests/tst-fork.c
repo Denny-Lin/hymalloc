@@ -5,16 +5,18 @@
 
 #include "test.h"
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <signal.h>
 #include <sys/wait.h>
 
-static volatile int stop;
+static atomic_bool stop;
 
 static void *
 worker (void *arg)
 {
   size_t n = (size_t) arg;
-  while (!stop)
+  while (!atomic_load_explicit (&stop, memory_order_relaxed))
     {
       void *p = malloc (n);
       CHECK (p != NULL);
@@ -57,7 +59,7 @@ main (void)
 	FAIL ("child %d ended with status %#x", i, status);
     }
 
-  stop = 1;
+  atomic_store_explicit (&stop, true, memory_order_relaxed);
   for (int i = 0; i < 8; i++)
     CHECK (pthread_join (t[i], NULL) == 0);
   return 0;

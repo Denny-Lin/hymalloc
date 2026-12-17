@@ -6,9 +6,29 @@ Try it with `LD_PRELOAD` without changing your code.
 
 ## Performance
 
-After a peak, **v0.3.0-rc.1** at its default 1% budget used 75% less
-memory than system glibc and handled 2.6% fewer pairs per second.
-With eight threads, its p99.9 latency was higher than glibc's.
+With eight threads on four CPUs, **v0.3.0-rc.2** at the default 1%
+budget used 160 MiB of resident memory, down from 255 MiB in RC1.
+Sampled p99.9 latency fell from 13.41 to 11.23 µs. With one CPU,
+p99.9 rose from 4.64 to 4.81 µs.
+
+| Version | RSS after peak | Slowest pair | Pairs/s | RSS, 8 threads | p99.9, 8 threads | Idle pages resident |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RC1, 1% | 250.9 MiB | 1.78 ms | 1102k | 255.1 MiB | 13.41 µs | 72.8% |
+| **RC2, 1% (default)** | **237.8 MiB** | **1.67 ms** | **1103k** | **159.6 MiB** | **11.23 µs** | **49.8%** |
+| RC1, 5% | 207.8 MiB | 1.80 ms | 1077k | 253.8 MiB | 16.42 µs | 1.40% |
+| RC2, 5% | 157.2 MiB | 1.69 ms | 1084k | 140.0 MiB | 11.98 µs | 1.65% |
+
+Linux ARM64 VM on Apple M5, four logical CPUs. The first five metrics
+are medians of six runs, including the median of the slowest pair
+in each run. Each pair frees one block, allocates another and writes
+to it. The last column uses 36 waits of 1.5 seconds across 12 runs.
+
+[Workloads and limits](BENCHMARKS.md) · [All 144 runs](bench/results/v0.3.0-rc.2.csv)
+
+<details>
+<summary>Earlier comparison of RC1 with glibc, jemalloc, mimalloc and TCMalloc</summary>
+
+These results come from a separate set of runs with RC1.
 
 | Allocator | RSS after peak | Slowest pair | Pairs/s | RSS, 8 threads | p99.9, 8 threads | Idle pages resident |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -28,7 +48,9 @@ of three runs. The slowest pair at 1% ranged from 3.6 to **52.7 ms**.
 The eight-thread columns use two runs. The last column is the median
 share of freed pages still resident during six 1.5 s waits.
 
-[Results, workloads and limits](BENCHMARKS.md) · [All 63 runs](bench/results/v0.3.0-rc.1.csv)
+[RC1 methods](https://github.com/Denny-Lin/hymalloc/blob/v0.3.0-rc.1/BENCHMARKS.md) · [All 63 runs](bench/results/v0.3.0-rc.1.csv)
+
+</details>
 
 ## Use
 
@@ -37,8 +59,8 @@ require Linux with glibc 2.34 or later. For ARM64, replace `x64` with
 `arm64` in both commands.
 
 ```sh
-tar xzf hymalloc-v0.3.0-rc.1-linux-x64.tar.gz
-LD_PRELOAD="$PWD/hymalloc-v0.3.0-rc.1-linux-x64/lib/libhymalloc.so" ./program
+tar xzf hymalloc-v0.3.0-rc.2-linux-x64.tar.gz
+LD_PRELOAD="$PWD/hymalloc-v0.3.0-rc.2-linux-x64/lib/libhymalloc.so" ./program
 ```
 
 Keep calling `free` as usual. Use a library path without spaces or
@@ -95,9 +117,13 @@ seven. `MALLOC_CHECK_` and `glibc.malloc.check` are unsupported.
 
 - Free chunks of at least 64 KiB record when they became available.
   Each arena tracks how long pages stayed free before reuse.
-- About once a second during activity, the arena chooses a delay from
-  its reuse history and measured page fault cost. It can wait twice as
-  long if that would avoid most of the predicted faults.
+- Each active arena uses the cost of bringing pages back and the
+  observed reuse times to choose a delay. It can make an early
+  decision, then updates the delay about once a second.
+- If the delay prevents fresh measurements for eight active windows,
+  the arena can try returning some pages early to measure their cost
+  on reuse. When large frees arrive in bursts, it can split a scan
+  across calls.
 - After a pause, an arena can give the program time to reuse a batch
   before scanning again. Continued reuse can extend that wait within
   the one-second window.
@@ -109,9 +135,9 @@ seven. `MALLOC_CHECK_` and `glibc.malloc.check` are unsupported.
 
 - No background thread runs a timer. If large frees stop, pages can
   stay resident until a later large `free` or `malloc_trim`.
-- A workload change can take several cycles to learn. If the program
-  reuses pages before the delay expires, the arena may get few fresh
-  fault samples.
+- A workload change can take several cycles to learn. A trial can
+  miss a large chunk if the estimated cost of bringing it back exceeds
+  the available credit or one second of the budget.
 - The budget is a target per arena. Bookkeeping and effects on other
   threads can add work. A scan aims for at most 1 ms under the lock,
   but a single `madvise` can run longer. Reusing released pages costs

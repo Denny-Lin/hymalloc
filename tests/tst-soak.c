@@ -16,6 +16,8 @@
 #include "test.h"
 #include <malloc.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -39,10 +41,10 @@ struct slot
 };
 
 static struct slot slots[NSLOTS];
-static volatile int stop;
+static atomic_bool stop;
 /* Set by the controller: 1 makes the workers free blocks only, 2 makes
    them sleep.  */
-static volatile int phase;
+static atomic_int phase;
 static unsigned long total_ops;
 static pthread_mutex_t total_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -220,9 +222,9 @@ worker (void *arg)
   uint64_t x = ((uintptr_t) arg + 1) * 0x9e3779b97f4a7c15ull;
   unsigned long ops = 0;
 
-  while (!stop)
+  while (!atomic_load_explicit (&stop, memory_order_relaxed))
     {
-      int ph = phase;
+      int ph = atomic_load_explicit (&phase, memory_order_relaxed);
       if (ph == 2)
 	{
 	  /* While the others are idle, one thread frees a large block now
@@ -301,7 +303,9 @@ main (void)
   for (unsigned int tick = 1;; tick++)
     {
       clock_gettime (CLOCK_MONOTONIC, &now);
-      if (now.tv_sec - start.tv_sec >= seconds)
+      if (now.tv_sec - start.tv_sec > seconds
+	  || (now.tv_sec - start.tv_sec == seconds
+	      && now.tv_nsec >= start.tv_nsec))
 	break;
       sleep_ms (100);
 
@@ -327,16 +331,16 @@ main (void)
       /* A wave: free most blocks, stay idle, then go on.  */
       if (tick % 20 == 0)
 	{
-	  phase = 1;
+	  atomic_store_explicit (&phase, 1, memory_order_relaxed);
 	  sleep_ms (300);
-	  phase = 2;
+	  atomic_store_explicit (&phase, 2, memory_order_relaxed);
 	  sleep_ms (idle_ms[rng (&x) % 4]);
-	  phase = 0;
+	  atomic_store_explicit (&phase, 0, memory_order_relaxed);
 	  waves++;
 	}
     }
 
-  stop = 1;
+  atomic_store_explicit (&stop, true, memory_order_relaxed);
   for (int i = 0; i < NTHREADS; i++)
     CHECK (pthread_join (t[i], NULL) == 0);
 
