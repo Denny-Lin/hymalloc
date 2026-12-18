@@ -40,13 +40,15 @@ main (int argc, char **argv)
 
   size_t ps = getpagesize ();
   size_t size = BLOCK_PAGES * ps;
+  size_t trigger_size = size + ps;
   char *blocks[NBLOCKS];
   void *guards[NBLOCKS];
 
   for (int i = 0; i < NBLOCKS; i++)
     {
-      blocks[i] = xmalloc (size);
-      memset (blocks[i], 1, size);
+      size_t bytes = i == NBLOCKS - 1 ? trigger_size : size;
+      blocks[i] = xmalloc (bytes);
+      memset (address_of (blocks[i]), 1, bytes);
       guards[i] = xmalloc (16);
     }
 
@@ -60,18 +62,30 @@ main (int argc, char **argv)
 
   /* Wait for longer than the longest trim delay; the locked page and
      the pages after it cannot be released.  */
-  sleep (3);
+  CHECK (sleep (3) == 0);
   free (blocks[1]);
   CHECK (resident_pages (locked + BLOCK_MARGIN, size - 2 * BLOCK_MARGIN) > 0);
 
-  /* Once the page is unlocked, the block is released at the next
-     chance.  */
+  /* The scan may have stopped below the locked page.  It must return
+     to the skipped range, even if that takes several frees.  Only
+     reuse the larger trigger, never the block being checked.  */
   CHECK (munlock (page, ps) == 0);
-  sleep (2);
-  free (blocks[2]);
-  size_t r = resident_pages (locked + BLOCK_MARGIN, size - 2 * BLOCK_MARGIN);
-  if (r != 0)
-    FAIL ("the block still has %zu resident pages", r);
+  CHECK (sleep (2) == 0);
+  void *trigger = blocks[NBLOCKS - 1];
+  uintptr_t expected = (uintptr_t) address_of (trigger);
+  for (int attempt = 1; ; ++attempt)
+    {
+      free (trigger);
+      size_t left = resident_pages (locked + BLOCK_MARGIN,
+                                    size - 2 * BLOCK_MARGIN);
+      if (left == 0)
+        break;
+      if (attempt == NBLOCKS * BLOCK_PAGES)
+        FAIL ("%zu pages still resident after %d frees", left, attempt);
+      trigger = xmalloc (trigger_size);
+      CHECK ((uintptr_t) trigger == expected);
+      CHECK (usleep (10000) == 0);
+    }
 
   for (int i = 0; i < NBLOCKS; i++)
     free (guards[i]);

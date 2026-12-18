@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <sys/mman.h>
 
-enum { NBLOCKS = 4 };
+enum { NBLOCKS = 4, BLOCK_PAGES = 32 };
 
 /* Check a page well inside each block, beyond the free chunk record
    and the pages used by the initial cost probe.  */
@@ -32,16 +32,19 @@ main (int argc, char **argv)
                        "glibc.malloc.mmap_threshold=16777216");
   check_hymalloc ();
   const size_t ps = getpagesize ();
-  const size_t size = 32 * ps;
+  const size_t size = BLOCK_PAGES * ps;
+  const size_t trigger_size = size + ps;
   uintptr_t addr[NBLOCKS];
   void *blocks[NBLOCKS + 2], *guards[NBLOCKS + 2];
 
-  /* Two extra blocks trigger free without having to allocate again.
-     The guards keep the blocks separate and away from the top.  */
+  /* The last trigger is larger so that allocating it again cannot
+     take one of the blocks whose residency we measure.  The guards
+     keep the blocks separate and away from the top.  */
   for (int i = 0; i < NBLOCKS + 2; ++i)
     {
-      blocks[i] = xmalloc (size);
-      memset (address_of (blocks[i]), 1, size);
+      size_t bytes = i == NBLOCKS + 1 ? trigger_size : size;
+      blocks[i] = xmalloc (bytes);
+      memset (address_of (blocks[i]), 1, bytes);
       guards[i] = xmalloc (64);
     }
   for (int i = 0; i < NBLOCKS; ++i)
@@ -64,10 +67,25 @@ main (int argc, char **argv)
   free (blocks[NBLOCKS]);
   CHECK (resident (addr, ps) == NBLOCKS);
 
-  /* A later free must still be able to release the unused blocks.  */
+  /* Later frees must release the unused blocks.  A scan can yield
+     between blocks or within a block.  Keep checking the same pages
+     and require the reused block to retain its contents.  */
   CHECK (sleep (2) == 0);
-  free (blocks[NBLOCKS + 1]);
-  CHECK (resident (addr, ps) == 1);
+  void *trigger = blocks[NBLOCKS + 1];
+  uintptr_t expected = (uintptr_t) address_of (trigger);
+  for (int attempt = 1; ; ++attempt)
+    {
+      free (trigger);
+      int left = resident (addr, ps);
+      CHECK (left >= 1);
+      if (left == 1)
+        break;
+      if (attempt == NBLOCKS * BLOCK_PAGES)
+        FAIL ("%d blocks still resident after %d frees", left, attempt);
+      trigger = xmalloc (trigger_size);
+      CHECK ((uintptr_t) trigger == expected);
+      CHECK (usleep (10000) == 0);
+    }
   for (size_t i = 0; i < size; ++i)
     CHECK (((volatile unsigned char *) p)[i] == 2);
   free (p);
