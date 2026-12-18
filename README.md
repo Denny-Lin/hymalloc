@@ -6,24 +6,24 @@ Try it with `LD_PRELOAD` without changing your code.
 
 ## Performance
 
-With eight threads on four CPUs, **v0.3.0-rc.2** at the default 1%
-budget used 160 MiB of resident memory, down from 255 MiB in RC1.
-Sampled p99.9 latency fell from 13.41 to 11.23 µs. With one CPU,
-p99.9 rose from 4.64 to 4.81 µs.
+**v0.3.0** returns large blocks in steps. In a 512 MiB test, this
+shortened the longest `free` in a typical run. Returning all the
+pages took longer and used more CPU. Immediately writing the entire
+block again took about 15–16 ms longer.
 
-| Version | RSS after peak | Slowest pair | Pairs/s | RSS, 8 threads | p99.9, 8 threads | Idle pages resident |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| RC1, 1% | 250.9 MiB | 1.78 ms | 1102k | 255.1 MiB | 13.41 µs | 72.8% |
-| **RC2, 1% (default)** | **237.8 MiB** | **1.67 ms** | **1103k** | **159.6 MiB** | **11.23 µs** | **49.8%** |
-| RC1, 5% | 207.8 MiB | 1.80 ms | 1077k | 253.8 MiB | 16.42 µs | 1.40% |
-| RC2, 5% | 157.2 MiB | 1.69 ms | 1084k | 140.0 MiB | 11.98 µs | 1.65% |
+| Version | Slowest `free` | All pages returned | Allocate and write | Request p99.9 | RSS after peaks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RC2, 1% | 26.70 ms | 26.70 ms | 76.58 ms | 22.72 ms | 233.6 MiB |
+| **0.3.0, 1% (default)** | **1.04 ms** | 3348 ms | 91.53 ms | **3.25 ms** | 237.5 MiB |
+| RC2, 5% | 26.65 ms | 26.66 ms | 76.43 ms | 23.27 ms | 155.5 MiB |
+| 0.3.0, 5% | **1.04 ms** | 323 ms | 92.08 ms | **1.35 ms** | 156.9 MiB |
 
-Linux ARM64 VM on Apple M5, four logical CPUs. The first five metrics
-are medians of six runs, including the median of the slowest pair
-in each run. Each pair frees one block, allocates another and writes
-to it. The last column uses 36 waits of 1.5 seconds across 12 runs.
+ARM64 Linux VM on Apple M5. The first three columns are medians of
+12 runs with at least 2 ms between frees. The last two use separate
+six-run tests with scheduled requests and two memory peaks.
+Eight-thread results varied with CPU count.
 
-[Workloads and limits](BENCHMARKS.md) · [All 144 runs](bench/results/v0.3.0-rc.2.csv)
+[Methods, CPU time and latency](BENCHMARKS.md) · [Paired results](bench/results/v0.3.0.csv)
 
 <details>
 <summary>Earlier comparison of RC1 with glibc, jemalloc, mimalloc and TCMalloc</summary>
@@ -59,8 +59,8 @@ require Linux with glibc 2.34 or later. For ARM64, replace `x64` with
 `arm64` in both commands.
 
 ```sh
-tar xzf hymalloc-v0.3.0-rc.2-linux-x64.tar.gz
-LD_PRELOAD="$PWD/hymalloc-v0.3.0-rc.2-linux-x64/lib/libhymalloc.so" ./program
+tar xzf hymalloc-v0.3.0-linux-x64.tar.gz
+LD_PRELOAD="$PWD/hymalloc-v0.3.0-linux-x64/lib/libhymalloc.so" ./program
 ```
 
 Keep calling `free` as usual. Use a library path without spaces or
@@ -70,8 +70,8 @@ loaded version and budget.
 ### Ubuntu packages
 
 The [PPA](https://launchpad.net/~denny0707/+archive/ubuntu/hymalloc)
-provides stable packages for Ubuntu 22.04, 24.04, 26.04 and 26.10 on
-amd64 and arm64. Use the archive above to try this release candidate.
+may have an earlier version. Check the installed version with
+`dpkg-query` or use the archive above for 0.3.0.
 
 ```sh
 sudo add-apt-repository ppa:denny0707/hymalloc
@@ -127,7 +127,9 @@ seven. `MALLOC_CHECK_` and `glibc.malloc.check` are unsupported.
 - After a pause, an arena can give the program time to reuse a batch
   before scanning again. Continued reuse can extend that wait within
   the one-second window.
-- A large `free` can return whole pages with `MADV_DONTNEED`. Unused
+- A large `free` can return whole pages with `MADV_DONTNEED`. The
+  arena uses recent costs per page to size each step. Later calls
+  can continue where a previous scan stopped within a block. Unused
   budget can accumulate for up to ten seconds. An explicit
   `malloc_trim` bypasses the wait.
 
@@ -153,6 +155,6 @@ seven. `MALLOC_CHECK_` and `glibc.malloc.check` are unsupported.
 `src/glibc` contains the allocator from glibc 2.44 with the idle page
 release changes. `src/compat` and `src/hymalloc.c` let it run as a
 separate library. The [glibc branch](https://github.com/Denny-Lin/hymalloc/tree/glibc)
-contains the patch series for glibc.
+tracks the integration work separately.
 
 [Hungyu Lin](https://github.com/Denny-Lin) · [Report a bug](https://github.com/Denny-Lin/hymalloc/issues) · [Authors](AUTHORS) · [LGPL-2.1-or-later](LICENSE)

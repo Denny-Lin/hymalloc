@@ -1578,13 +1578,11 @@ unlink_chunk (mstate av, mchunkptr p)
    does not cover the time to keep the records, which free and malloc
    spend whenever they create or split a free chunk of TRIM_MIN_SIZE
    bytes or more, nor costs that fall on other threads, such as TLB
-   flushes on other CPUs when pages are released.  The pages of one
-   chunk are released with one call to madvise, so an attempt can take
-   longer than its allowance by the time to release the largest idle
-   chunk, as malloc_trim and the trimming of the top chunk can.  That
-   time counts against the budget, so the arena backs off afterwards.
-   Splitting the release of a chunk would need its progress in the
-   record and is not done.
+   flushes on other CPUs when pages are released.  Release a large
+   chunk from its end in steps, leaving its beginning available for
+   malloc.  Size each step from recent successful calls to madvise in
+   this arena.  A call already in progress can still exceed its time
+   allowance.  Charge all the time spent, including failed attempts.
 
    The budget is not divided between arenas.  The number of arenas
    never goes down, so a program that once had many threads would keep
@@ -1632,9 +1630,8 @@ unlink_chunk (mstate av, mchunkptr p)
    released pages have been used again in a window, see
    trim_should_sample.  */
 #define TRIM_SAMPLE_AFTER (4 * TRIM_FAULT_PAGES)
-/* Use up to this many milliseconds of credit per scan, capped at one
-   millisecond of work.  The last chunk is released whole and can take
-   the scan past that limit.  */
+/* Use up to this many milliseconds of credit per scan.  Recheck the
+   time before each part of a chunk, even within one scan.  */
 #define TRIM_ATTEMPT_MS   100
 #define TRIM_SCAN_NS      1000000ULL
 
@@ -1744,7 +1741,6 @@ struct malloc_state
      nothing is held.  trim_held_top says whether the memory came from
      the top chunk.  */
   bool trim_no_count;
-  bool trim_held_released;
   bool trim_held_top;
   /* Whether the arena took unreleased pages since the last check,
      and whether any were free before this window.  trim_resume_until
@@ -1759,6 +1755,8 @@ struct malloc_state
   uint64_t trim_held_freed;
   uintptr_t trim_held_from;
   uintptr_t trim_held_to;
+  /* The released part of the held range ends at trim_held_to.  */
+  uintptr_t trim_held_released_from;
   /* Next bin to look at for idle chunks, and whether to look at it from
      its first chunk rather than from its last one.  */
   int trim_next_bin;
@@ -1791,6 +1789,18 @@ struct malloc_state
   uint32_t trim_search_wait;
   /* Unspent nanoseconds of a scan split across several frees.  */
   uint32_t trim_scan_left;
+  /* Estimated nanoseconds per page and mean absolute prediction error.  */
+  uint32_t trim_release_cost;
+  uint32_t trim_release_error;
+  /* Largest number of pages covered by a successful probe.  */
+  uint32_t trim_probe_pages;
+  /* Per-page cost weighted by time spent in the kernel.  */
+  uint32_t trim_release_guard;
+  /* End of an unfinished release, and time available between
+     checks during that release, in nanoseconds.  */
+  uint64_t trim_partial_end;
+  uint32_t trim_spare;
+  uint32_t trim_previous_spare;
   /* Start of this window and time of the last release, in
      milliseconds.  */
   uint64_t trim_window_start;
@@ -1985,9 +1995,10 @@ madvise_thp (void *p, INTERNAL_SIZE_T size)
 
 /* Free chunks of at least TRIM_MIN_SIZE bytes keep this record after
    their bin links.  TIME is when the chunk became free, in
-   milliseconds, shifted left by one; its low bit is set once the pages
-   of the chunk have been released.  CHECK is TIME xor the address of
-   the chunk, so that stale data is not taken for a record.
+   milliseconds, shifted left by two.  The low bits distinguish a
+   fresh chunk, a released chunk, a released suffix and a pass that
+   needs a retry.  CHECK is TIME xor the address of the chunk, so that
+   stale data is not taken for a record.
 
    Stale data can still match, with a chance of 2^-64, and some paths
    below leave a record that is out of date on purpose.  A wrong record
@@ -2007,6 +2018,47 @@ struct trim_record
 /* Number of bytes at the start of a free chunk that are never
    released.  */
 #define TRIM_KEEP (sizeof (struct malloc_chunk) + sizeof (struct trim_record))
+
+/* Both PARTIAL and RETRY carry a position.  Only RELEASED, with
+   neither kind of position, means that all pages were released.  */
+#define TRIM_RELEASED 1
+#define TRIM_PARTIAL 2
+#define TRIM_RETRY (TRIM_PARTIAL | TRIM_RELEASED)
+#define TRIM_FLAGS (TRIM_PARTIAL | TRIM_RELEASED)
+
+/* Only an unfinished pass uses this extra word.  It counts complete
+   pages from the high end.  At least one page remains in front, so
+   even if the word starts on a page boundary it is outside the next
+   step until the final call, which can discard it.  Keep TRIM_KEEP
+   unchanged for malloc_trim too.  */
+#define trim_progress_pages(p) \
+  (*(size_t *) ((char *) (p) + TRIM_KEEP))
+
+/* Recover the next scan position within the current chunk.  A failed
+   malloc_trim can discard the first page and clear the count.  In that
+   case, or if the count no longer fits, start from the high end.  */
+static inline uintptr_t
+trim_scan_position (mchunkptr p, uintptr_t first, uintptr_t end, size_t ps)
+{
+  if ((trim_record_at (p)->time & TRIM_PARTIAL) != 0 && first < end)
+    {
+      size_t pages = trim_progress_pages (p);
+      if (pages < (end - first) / ps)
+	return end - pages * ps;
+    }
+  return end;
+}
+
+/* Only a pass without gaps proves that the suffix was released.
+   A retry cursor is for scanning only.  Discard it on a split or
+   merge and conservatively count the pages as still resident.  */
+static inline uintptr_t
+trim_prefix_end (mchunkptr p, uintptr_t first, uintptr_t end, size_t ps)
+{
+  if ((trim_record_at (p)->time & TRIM_FLAGS) != TRIM_PARTIAL)
+    return end;
+  return trim_scan_position (p, first, end, ps);
+}
 
 static __always_inline bool
 trim_enabled (void)
@@ -2066,7 +2118,17 @@ trim_record_set (mchunkptr p, uint64_t time, bool released)
 {
   struct trim_record *r = trim_record_at (p);
 
-  r->time = (time << 1) | released;
+  r->time = (time << 2) | (released ? TRIM_RELEASED : 0);
+  r->check = r->time ^ (uintptr_t) p;
+}
+
+/* An unfinished scan, with at least one whole page still in front.  */
+static inline void
+trim_record_progress (mchunkptr p, uint64_t time, size_t pages, bool retry)
+{
+  struct trim_record *r = trim_record_at (p);
+  trim_progress_pages (p) = pages;
+  r->time = (time << 2) | (retry ? TRIM_RETRY : TRIM_PARTIAL);
   r->check = r->time ^ (uintptr_t) p;
 }
 
@@ -2078,8 +2140,8 @@ trim_record_get (mchunkptr p, uint64_t *time, bool *released)
 
   if ((r->time ^ (uintptr_t) p) != r->check)
     return false;
-  *time = r->time >> 1;
-  *released = r->time & 1;
+  *time = r->time >> 2;
+  *released = (r->time & TRIM_FLAGS) == TRIM_RELEASED;
   return true;
 }
 
@@ -2089,24 +2151,8 @@ trim_record_clear (mchunkptr p)
 {
   struct trim_record *r = trim_record_at (p);
 
-  r->check = ~(r->time ^ (uintptr_t) p);
-}
-
-/* Give free chunk TO the record of free chunk FROM, or no record if FROM
-   has none, without checking which: CHECK is moved to the new address
-   either way.  If CLEAR, the copy says that the pages have not been
-   released.  The two records must not overlap.  */
-static void
-trim_record_copy (mchunkptr to, mchunkptr from, bool clear)
-{
-  struct trim_record *f = trim_record_at (from);
-  struct trim_record *r = trim_record_at (to);
-  uint64_t time = f->time;
-  uint64_t check = f->check;
-  uint64_t bit = clear ? time & 1 : 0;
-
-  r->time = time ^ bit;
-  r->check = check ^ (uintptr_t) from ^ (uintptr_t) to ^ bit;
+  r->time = 0;
+  r->check = ~(uint64_t) (uintptr_t) p;
 }
 
 /* Write a new record into free chunk P, which became free just now.
@@ -2124,6 +2170,19 @@ trim_record_new (mchunkptr p, uint64_t *now)
   return true;
 }
 
+/* Record the intersection of the released suffix [POS, END) with the
+   complete pages of P after a split or a forward merge.  */
+static void
+trim_save_suffix (mchunkptr p, uint64_t freed, uintptr_t pos, uintptr_t end)
+{
+  size_t ps = GLRO (dl_pagesize);
+  uintptr_t first = ALIGN_UP ((uintptr_t) p + TRIM_KEEP, ps);
+  if (first < pos && pos < end)
+    trim_record_progress (p, freed, (end - pos) / ps, false);
+  else
+    trim_record_set (p, freed, first < end && pos <= first);
+}
+
 /* Chunk P of SIZE bytes in arena AV has just become free.  It was
    merged with the free chunk of BACK bytes before it and with the free
    chunk NEXT of FWD bytes after it, where BACK and FWD are 0 if not.
@@ -2132,16 +2191,17 @@ trim_record_new (mchunkptr p, uint64_t *now)
    as the memory just freed, P keeps its record instead of reading the
    clock for a new one.  Taking the record of the largest part keeps a
    small chunk that has been free for long from making a large chunk
-   that was freed just now look idle.  So a free chunk does not look new each time memory
-   next to it is freed, which would keep it from being released while
+   that was freed just now look idle.  A chunk does not look new each
+   time memory next to it is freed, which would prevent release while
    the program allocates and frees at its edge, and freeing next to a
    free chunk, as when a program frees many blocks in a row, costs no
    more than a few loads.  The memory just freed then counts as free
    for as long as that chunk, so it can be released before it has stayed
    unused for the delay; if it is used again, its faults are counted and
-   the delay grows.  The pages of the chunk count as not released, since
-   only some of them are; the released ones are released again later,
-   which costs little, as madvise has no pages to free there.
+   the delay grows.  A record inherited from NEXT keeps the pages
+   already released at its end, even when that was all of NEXT.
+   Extending a chunk at the high end makes its old suffix an
+   interior range, so start over to include the newly freed pages.
 
    trim_note_free is inlined and only checks whether P keeps its record
    as it is, the common case; trim_record_free does the rest.  */
@@ -2157,9 +2217,9 @@ trim_record_free (mstate av, mchunkptr p, INTERNAL_SIZE_T own,
      next to again is in use: the program allocates from it and frees
      into it.  Keeping its old time would make it look idle for longer
      and longer, so that it would be released again and again, whatever
-     the delay, and every allocation from it would fault.  So it gets the
-     current time instead.  This happens once after each release, so
-     reading the clock costs little.  */
+     the delay, and every allocation from it would fault.  Restart the
+     delay when clearing a fully released record.  A forward merge
+     can keep that record as described below.  */
   if (back >= TRIM_MIN_SIZE && back >= own && back >= fwd)
     {
       if (trim_record_get (p, &freed, &released))
@@ -2172,11 +2232,33 @@ trim_record_free (mstate av, mchunkptr p, INTERNAL_SIZE_T own,
     }
   if (fwd >= TRIM_MIN_SIZE && fwd >= own)
     {
-      if (trim_record_get (next, &freed, &released) && released
-	  && trim_now (&now))
-	trim_record_set (p, now, false);
+      if (trim_record_get (next, &freed, &released))
+	{
+	  if (released
+	      || (trim_record_at (next)->time & TRIM_FLAGS) == TRIM_PARTIAL)
+	    {
+	      size_t ps = GLRO (dl_pagesize);
+	      uintptr_t first = ALIGN_UP ((uintptr_t) next + TRIM_KEEP, ps);
+	      uintptr_t end = ALIGN_DOWN ((uintptr_t) next + fwd, ps);
+	      uintptr_t pos = first;
+	      if (!released)
+		pos = trim_scan_position (next, first, end, ps);
+	      /* Restart the delay only when adding complete pages
+		 before a fully released chunk.  A smaller free does
+		 not need a clock reading or a new release.  */
+	      if (released && ALIGN_UP ((uintptr_t) p + TRIM_KEEP, ps) < first
+		  && trim_now (&now))
+		{
+		  av->trim_free_time = now;
+		  freed = now;
+		}
+	      trim_save_suffix (p, freed, pos, end);
+	      return;
+	    }
+	  trim_record_set (p, freed, false);
+	}
       else
-	trim_record_copy (p, next, true);
+	trim_record_clear (p);
       return;
     }
   if (trim_record_new (p, &now))
@@ -2189,10 +2271,9 @@ trim_note_free (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
 {
   INTERNAL_SIZE_T own = size - back - fwd;
 
-  /* P keeps what it has, a record, or none if the clock could not be
-     read when it got one; only a record that says released changes.  */
+  /* Extending a chunk invalidates its release state or retry position.  */
   if (back >= TRIM_MIN_SIZE && back >= own && back >= fwd
-      && (trim_record_at (p)->time & 1) == 0)
+      && (trim_record_at (p)->time & TRIM_FLAGS) == 0)
     return;
   trim_record_free (av, p, own, back, next, fwd);
 }
@@ -2211,7 +2292,7 @@ trim_keeps_record (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
   return (p != av->top && merged_back >= TRIM_MIN_SIZE
 	  && merged_back >= before - merged_back
 	  && merged_back >= size - before
-	  && (trim_record_at (p)->time & 1) == 0);
+	  && (trim_record_at (p)->time & TRIM_FLAGS) == 0);
 }
 
 /* A free of a chunk of TRIM_MIN_SIZE bytes or more in arena AV has gone
@@ -2233,26 +2314,19 @@ trim_check_release (mstate av)
 /* Measure the time to fault in a released page in arena AV, at time NOW
    in milliseconds, on the released pages from FROM to TO of a chunk
    VICTIM that is being allocated.  The first byte of up to
-   TRIM_FAULT_PAGES pages that start before TO is written, as the
-   program will touch them, so allocations smaller than a page, which
-   malloc takes one after another from a free chunk, are measured too,
-   while the program and the kernel run as they do.  Released pages read
-   as zeros, so writing a zero byte to each does not change what the
-   program sees, and the allocation is not returned to the program yet
-   anyway.
+   TRIM_FAULT_PAGES pages that start before TO is written.  These
+   pages will serve the allocation or hold the new free record.  This
+   also measures allocations smaller than a page as malloc takes them
+   one after another from a free chunk.  The allocation has not yet
+   been returned to the program.
 
    Nothing is written in the chunk header of VICTIM, whose first word
-   belongs to the previous chunk.  The bin links and the record after
-   the header can be written: every caller of trim_note_alloc has taken
-   VICTIM off its bin before, or does not read its links again, and
-   trim_note_alloc reads the record before this.  Starting after the
-   first TRIM_KEEP bytes instead would never measure allocations of
-   TRIM_KEEP bytes or less, and an arena that only makes such
-   allocations would keep the estimate of trim_measure_fault, which is
-   often too low under load.  The page that the original chunk started
-   in was not released; if it is measured, the measurement is low once.
-   A sample normally accounts for a quarter of the estimate.
-   The first sample and a sample after a trial are handled below.
+   belongs to the previous chunk.  On a split, trim_note_alloc may
+   include a page that will hold the record of the remainder.  The
+   remainder is still free storage at this point.  Its header, links
+   and record are written after sampling.  A sample normally accounts
+   for a quarter of the estimate.  The first sample and a sample after
+   a trial are handled below.
 
    Each page is timed on its own, and the measurement is the median.
    The first faults after the program has been idle can cost several
@@ -2411,15 +2485,12 @@ trim_flush_reused (mstate av, uint64_t now)
   av->trim_pending_pages = 0;
 }
 
-/* The part of trim_note_alloc that counts the pages from FIRST to END
-   that the allocation of NB bytes from free chunk VICTIM of SIZE bytes
-   in arena AV starts to use, which became free at time FREED and had
-   been released if RELEASED.  While _int_memalign allocates, the
-   record is held instead.  */
+/* Count the pages in [FIRST, END) taken from VICTIM, including any
+   page needed for a new free record.  Both bounds are page aligned.
+   While _int_memalign allocates, hold the record instead.  */
 static void
 trim_count_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
-		  INTERNAL_SIZE_T nb, uint64_t freed, bool released,
-		  uintptr_t first, uintptr_t end)
+		  uint64_t freed, bool released, uintptr_t first, uintptr_t end)
 {
   const size_t ps = GLRO (dl_pagesize);
 
@@ -2435,10 +2506,10 @@ trim_count_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
   if (av->trim_no_count)
     {
       av->trim_held_freed = freed;
-      av->trim_held_released = released;
       av->trim_held_top = false;
       av->trim_held_from = first;
       av->trim_held_to = ALIGN_DOWN ((uintptr_t) victim + size, ps);
+      av->trim_held_released_from = released ? first : av->trim_held_to;
       return;
     }
   if (end <= first)
@@ -2481,10 +2552,27 @@ trim_count_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
   if (now - freed >= av->trim_delay)
     av->trim_refaulted_late += pages;
   if (skip != UINT32_MAX)
-    trim_sample_fault (av, victim, first + (uintptr_t) skip * ps,
-		       MIN ((uintptr_t) victim + nb,
-			    ALIGN_DOWN ((uintptr_t) victim + size, ps)),
-		       now);
+    trim_sample_fault (av, victim, first + (uintptr_t) skip * ps, end, now);
+}
+
+/* Count both halves before writing the remainder record.  Even a very
+   small allocation can move the extra word onto another page.  */
+static void __attribute_noinline__
+trim_alloc_partial (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
+		    INTERNAL_SIZE_T nb, uint64_t freed, uintptr_t first,
+		    uintptr_t end)
+{
+  size_t ps = GLRO (dl_pagesize);
+  uintptr_t hi = ALIGN_DOWN ((uintptr_t) victim + size, ps);
+  uintptr_t pos = trim_prefix_end (victim, first, hi, ps);
+
+  trim_count_alloc (av, victim, size, freed, false, first, MIN (pos, end));
+  if (av->trim_no_count)
+    av->trim_held_released_from = pos;
+  else if (pos < end)
+    trim_count_alloc (av, victim, size, freed, true, pos, end);
+  if (size - nb >= TRIM_MIN_SIZE)
+    trim_save_suffix (chunk_at_offset (victim, nb), freed, pos, hi);
 }
 
 /* NB bytes at the start of free chunk VICTIM of SIZE bytes in arena AV
@@ -2492,9 +2580,8 @@ trim_count_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
    the record of VICTIM to the rest of the chunk, which stays free.  If
    VICTIM has no record, neither has the rest, so that old data there is
    not taken for a record.  This must be called before the rest of the
-   chunk is set up.  The record is only checked when there are pages to
-   count, since malloc often takes small pieces of the same free chunk
-   one after another.  */
+   chunk is set up.  An unfinished scan needs its position adjusted
+   even when the allocation itself takes less than a page.  */
 static __always_inline void
 trim_note_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
 		 INTERNAL_SIZE_T nb)
@@ -2502,39 +2589,38 @@ trim_note_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T size,
   if (size < TRIM_MIN_SIZE)
     return;
 
-  /* The pages that the allocation starts to use: those that start inside
-     it.  The page that VICTIM starts in is used by the chunk before it
-     already, which is what malloc took before VICTIM when it takes piece
-     after piece of a free chunk.  Starting after the first TRIM_KEEP
-     bytes instead, which are never released, would miss every page when
-     the pieces are smaller than TRIM_KEEP, since each page then starts
-     inside the first TRIM_KEEP bytes of some piece.  Of the chunk that
-     was released, this counts at most its first page too many.  With
-     pages of 64 KiB, a chunk of less than two pages and TRIM_KEEP bytes
-     may have no page that can be released, and its first page is then
-     the only one counted, which makes releasing other chunks look
-     costlier than it is.  This is left as it is: leaving out such
-     chunks would miss the pages of a piece of a larger chunk that was
-     released, and TRIM_MIN_SIZE is chosen for pages of 4 KiB.  */
+  /* Count complete pages that leave the releasable range.  Never
+     charge the page kept for the header each time a small allocation
+     at a page boundary is freed back into the same released chunk.
+     When the remainder keeps a record, include its first TRIM_KEEP
+     bytes at the other end too.  Its record will touch the last of
+     those bytes.  The end here is then exactly the first page of the
+     next piece, even for pieces smaller than TRIM_KEEP.  */
   const size_t ps = GLRO (dl_pagesize);
-  uintptr_t first = ALIGN_UP ((uintptr_t) victim, ps);
-  uintptr_t end = MIN (ALIGN_UP ((uintptr_t) victim + nb, ps),
+  bool keep = size - nb >= TRIM_MIN_SIZE;
+  uintptr_t first = ALIGN_UP ((uintptr_t) victim + TRIM_KEEP, ps);
+  uintptr_t used = (uintptr_t) victim + nb + (keep ? TRIM_KEEP : 0);
+  uintptr_t end = MIN (ALIGN_UP (used, ps),
 		       ALIGN_DOWN ((uintptr_t) victim + size, ps));
-  /* Read the record before trim_count_alloc, which can write to the
-     first page of VICTIM, see trim_sample_fault.  KEY is CHECK xor the
-     address, so that the record moves to the rest of the chunk as it is,
-     whether it is valid or not.  */
+
+  /* KEY is CHECK xor the address, so the record moves to the rest of
+     the chunk as it is, whether it is valid or not.  */
   struct trim_record *v = trim_record_at (victim);
   uint64_t time = v->time;
   uint64_t key = v->check ^ (uintptr_t) victim;
 
+  if (__glibc_unlikely ((time & TRIM_PARTIAL) != 0) && key == time)
+    {
+      trim_alloc_partial (av, victim, size, nb, time >> 2, first, end);
+      return;
+    }
   if ((end > first || __glibc_unlikely (av->trim_no_count)) && key == time)
-    trim_count_alloc (av, victim, size, nb, time >> 1, time & 1, first,
-		      end);
+    trim_count_alloc (av, victim, size, time >> 2, time & TRIM_RELEASED,
+		      first, end);
 
   /* Give the rest of the chunk the record after counting, since writing
      it can fault in the page that trim_count_alloc measures.  */
-  if (size - nb >= TRIM_MIN_SIZE)
+  if (keep)
     {
       mchunkptr rest = chunk_at_offset (victim, nb);
       struct trim_record *r = trim_record_at (rest);
@@ -2553,13 +2639,14 @@ trim_note_top (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
   uint64_t freed;
   bool released;
 
-  if (size < TRIM_MIN_SIZE || !trim_record_get (p, &freed, &released)
-      || !released)
+  if (size < TRIM_MIN_SIZE || !trim_record_get (p, &freed, &released))
     return;
 
   const size_t ps = GLRO (dl_pagesize);
   uintptr_t start = ALIGN_UP ((uintptr_t) p + TRIM_KEEP, ps);
   uintptr_t end = ALIGN_DOWN ((uintptr_t) p + size, ps);
+  if (!released)
+    start = trim_prefix_end (p, start, end, ps);
   if (end <= start)
     return;
 
@@ -2576,49 +2663,38 @@ trim_note_top (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
   av->trim_top_freed = freed;
 }
 
-/* Give free chunk P of SIZE bytes in arena AV the record of memory that
-   became free at time FREED and, unless PARTLY, was released.  With
-   perturb, free has written to all its pages, so P only gets the time,
-   and later attempts release it within the budget, as when only part of
-   it was released; if it is used again before that, the faults on its
-   released pages are not counted, but no page stays resident while P
-   counts as released.  If trim_measure_fault wrote to P, the few pages it
-   wrote to are released again; that madvise of at most TRIM_FAULT_PAGES
-   pages, on the rare paths that call this, is neither checked against
-   the allowance nor counted, which would take two more readings of the
-   clock.  errno is left unchanged, since this is called from malloc and
-   realloc.  */
+/* Restore a released suffix after freeing a realloc remainder or an
+   old top chunk.  A perturb fill wrote to the entire chunk.  A probe
+   touched at most TRIM_FAULT_PAGES at the front.  Leave those pages
+   to the next budgeted scan.  */
 static void
-trim_record_released (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
-		      uint64_t freed, bool partly)
+trim_restore_suffix (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
+		     uint64_t freed, uintptr_t pos)
 {
-  bool released = perturb_byte == 0 && !partly;
+  size_t ps = GLRO (dl_pagesize);
+  uintptr_t end = ALIGN_DOWN ((uintptr_t) p + size, ps);
 
-  if (released && av->trim_probed == p)
+  if (perturb_byte != 0)
+    pos = end;
+  else if (av->trim_probed == p)
     {
-      const size_t ps = GLRO (dl_pagesize);
-      uintptr_t page = ALIGN_UP ((uintptr_t) p + TRIM_KEEP, ps);
-      uintptr_t end = ALIGN_DOWN ((uintptr_t) p + size, ps);
-      int err = errno;
-      released = (end > page
-		  && __madvise ((void *) page,
-				MIN (end - page, TRIM_FAULT_PAGES * ps),
-				MADV_DONTNEED) == 0);
-      __set_errno (err);
+      uintptr_t first = ALIGN_UP ((uintptr_t) p + TRIM_KEEP, ps);
+      if (first < end)
+	pos = MAX (pos, first + MIN (end - first, TRIM_FAULT_PAGES * ps));
     }
-  trim_record_set (p, freed, released);
+  trim_save_suffix (p, freed, pos, end);
 }
 
-/* malloc_trim has just released the pages of free chunk P.  If P has a
-   record, mark it as released.  */
+/* Record the result of malloc_trim.  A debug fill writes to every
+   page before madvise, including any previously released suffix.  */
 static void
-trim_note_trimmed (mchunkptr p)
+trim_note_trimmed (mchunkptr p, bool success)
 {
   uint64_t freed;
   bool released;
 
   if (chunksize (p) >= TRIM_MIN_SIZE && trim_record_get (p, &freed, &released))
-    trim_record_set (p, freed, true);
+    trim_record_set (p, freed, success);
 }
 
 /* Make the range of released pages of the top chunk of arena AV lie
@@ -2640,12 +2716,12 @@ trim_clamp_top (mstate av)
 
 /* The old top chunk OLD_TOP of arena AV has just been freed because the
    arena got memory elsewhere.  START, END and FREED are the range of
-   released pages of the top chunk and its time before that, and PROBES
-   trim_probed was cleared before OLD_TOP was freed.  If OLD_TOP holds
-   some of those pages, it gets their record.  If free has made OLD_TOP
-   the top chunk again, which happens when heap_trim removes the new heap
-   right away, the range is kept for it instead, unless free wrote to it
-   for perturb or to measure the fault cost.
+   released pages of the top chunk and its time before that.
+   trim_probed was cleared before OLD_TOP was freed.  If those pages
+   reach the end of OLD_TOP, it gets their record.  When heap_trim
+   removes the new heap right away, OLD_TOP becomes the top chunk
+   again.  Keep the range for it unless free wrote to it for perturb
+   or to measure the fault cost.
 
    If free merged OLD_TOP with the free chunk before it, OLD_TOP is no
    longer the start of a chunk, and the record written here lies inside
@@ -2677,7 +2753,7 @@ trim_note_old_top (mstate av, mchunkptr old_top, uintptr_t start,
   uintptr_t to = ALIGN_DOWN ((uintptr_t) old_top + size, ps);
   if (size < TRIM_MIN_SIZE || MAX (start, from) >= MIN (end, to))
     return;
-  trim_record_released (av, old_top, size, freed, start > from || end < to);
+  trim_restore_suffix (av, old_top, size, freed, end < to ? to : start);
 }
 
 /* The first NB bytes of the top chunk VICTIM of arena AV are being
@@ -2699,9 +2775,9 @@ trim_note_top_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T nb)
   if (av->trim_no_count)
     {
       av->trim_held_freed = av->trim_top_freed;
-      av->trim_held_released = true;
       av->trim_held_top = true;
       av->trim_held_from = ALIGN_DOWN (start, ps);
+      av->trim_held_released_from = av->trim_held_from;
       av->trim_held_to = MIN (ALIGN_UP (end, ps), av->trim_top_end);
       return;
     }
@@ -2723,6 +2799,59 @@ trim_note_top_alloc (mstate av, mchunkptr victim, INTERNAL_SIZE_T nb)
   if (skip != UINT32_MAX)
     trim_sample_fault (av, victim, ALIGN_DOWN (start, ps) + (uintptr_t) skip * ps,
 		       end, now);
+}
+
+/* Estimate the time per page from successful calls only.  Smooth
+   ordinary changes, but use the new cost immediately if one call took
+   the whole scan.  */
+static void
+trim_learn_release (mstate av, uint32_t pages, uint64_t elapsed)
+{
+  if (elapsed == 0)
+    return;
+  uint32_t cost = MIN (1 + (elapsed - 1) / pages, TRIM_SCAN_NS);
+  /* A long stretch of untouched pages can cost almost nothing.
+     Give those samples little weight when limiting the size of a
+     single call.  A full scan's worth of work can replace the
+     estimate at once.  Keep the faster moving estimate below for
+     the remaining time within the scan.  */
+  uint64_t weight = MIN (elapsed, TRIM_SCAN_NS);
+  uint64_t guard = av->trim_release_guard;
+  if (guard == 0)
+    av->trim_release_guard = cost;
+  else
+    av->trim_release_guard = (guard * (TRIM_SCAN_NS - weight)
+			      + cost * weight) / TRIM_SCAN_NS;
+  uint32_t old = av->trim_release_cost;
+  if (old == 0 || elapsed >= TRIM_SCAN_NS)
+    {
+      av->trim_release_cost = cost;
+      av->trim_release_error = cost;
+    }
+  else
+    {
+      uint32_t error = old > cost ? old - cost : cost - old;
+      av->trim_release_cost = (3 * old + cost) / 4;
+      av->trim_release_error = (3 * av->trim_release_error + error) / 4;
+    }
+}
+
+/* Avoid repeatedly ramping up from a probe on every free.  A
+   single expensive page can raise the guard sharply.  Keep the
+   probe size as a way to recover while still respecting LEFT.  */
+static inline uint32_t
+trim_release_pages (mstate av, uint64_t left)
+{
+  if (av->trim_release_cost == 0)
+    return 1;
+  uint32_t cost = av->trim_release_cost + av->trim_release_error;
+  /* A cold probe may itself have seen untouched pages.  Use the
+     measured fault time as a second estimate of the cost of touching
+     populated pages.  Neither estimate limits a call to less than
+     the scale of the probe, unless the actual release cost does.  */
+  uint32_t guard = MAX (av->trim_release_guard, av->trim_fault_cost);
+  uint32_t limit = MAX (av->trim_probe_pages, TRIM_SCAN_NS / guard);
+  return MAX (1U, MIN (limit, left / cost));
 }
 
 /* The bins that can hold chunks of TRIM_MIN_SIZE bytes or more are the
@@ -2788,12 +2917,27 @@ trim_probe_fault (mstate av)
 	  uint64_t freed;
 	  bool released;
 
-	  if (size < TRIM_MIN_SIZE || end <= page
-	      || (trim_record_get (p, &freed, &released) && released))
+	  if (size < TRIM_MIN_SIZE || end <= page)
+	    continue;
+	  bool recorded = trim_record_get (p, &freed, &released);
+	  if (recorded && released)
 	    continue;
 
+	  /* A probe must not overwrite the extra word or touch pages
+	     already returned by a partial release.  */
+	  if (recorded && (trim_record_at (p)->time & TRIM_PARTIAL) != 0)
+	    {
+	      end = trim_scan_position (p, page, end, ps);
+	      page = ALIGN_UP ((uintptr_t) p + TRIM_KEEP + sizeof (size_t),
+			       ps);
+	      if (page >= end)
+		continue;
+	    }
 	  size_t n = MIN ((end - page) / ps, TRIM_FAULT_PAGES);
-	  uint64_t start, end_time;
+	  uint64_t start, end_time, before = 0;
+	  bool learn = av->trim_release_cost == 0;
+	  if (learn && !trim_clock (&before))
+	    return;
 	  /* A chunk whose pages cannot be released, for instance because
 	     one is locked, is skipped, so that the next one is tried, but
 	     at most TRIM_PROBE_FAILURES times, so that many such chunks do
@@ -2818,6 +2962,9 @@ trim_probe_fault (mstate av)
 	    *(volatile char *) (page + j * ps) = 0;
 	  if (!trim_clock (&end_time) || end_time <= start)
 	    return;
+	  av->trim_probe_pages = MAX (av->trim_probe_pages, n);
+	  if (learn && start > before)
+	    trim_learn_release (av, n, start - before);
 	  uint64_t cost = MIN ((end_time - start) / n, UINT32_MAX);
 	  cost = MAX (cost, 1);
 
@@ -2837,19 +2984,20 @@ trim_probe_fault (mstate av)
 
 /* The time that trim_probe_fault takes counts as time spent releasing
    pages, so that it stays within the budget.  */
-static void
+static uint64_t
 trim_measure_fault (mstate av)
 {
   uint64_t start, end;
 
   if (!trim_clock (&start))
-    return;
+    return TRIM_SCAN_NS;
   trim_probe_fault (av);
-  if (trim_clock (&end) && end > start)
-    {
-      av->trim_release_time += end - start;
-      av->trim_credit -= end - start;
-    }
+  /* If the final reading fails, charge the scan allowance and stop.  */
+  uint64_t spent = (trim_clock (&end) && end >= start
+		    ? end - start : TRIM_SCAN_NS);
+  av->trim_release_time += spent;
+  av->trim_credit -= spent;
+  return spent;
 }
 
 /* Choose a delay from the reuse history of arena AV over DURATION ms.
@@ -3037,8 +3185,10 @@ trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
   while (i < TRIM_BUCKETS - 1 && now - freed >= (2U << i))
     i++;
   av->trim_reused[i] += pages;
-  if (av->trim_held_released)
+  start = MAX (start, av->trim_held_released_from);
+  if (start < end)
     {
+      pages = (end - start) / ps;
       av->trim_refaulted += pages;
       if (now - freed >= av->trim_delay)
 	av->trim_refaulted_late += pages;
@@ -3057,15 +3207,18 @@ trim_note_held (mstate av, mchunkptr p, INTERNAL_SIZE_T nb)
 /* Set *SPENT to the time since START, in nanoseconds, or to LIMIT if
    the clock cannot be read, so that the caller stops.  *SPENT never
    decreases.  */
-static void
+static bool
 trim_update_spent (uint64_t start, uint64_t limit, uint64_t *spent)
 {
   uint64_t now;
 
-  if (trim_clock (&now))
-    *spent = MAX (*spent, now - start);
-  else
-    *spent = MAX (*spent, limit);
+  if (!trim_clock (&now) || now < start)
+    {
+      *spent = MAX (*spent, limit);
+      return false;
+    }
+  *spent = MAX (*spent, now - start);
+  return true;
 }
 
 /* Release the pages of the free chunks in arena AV that have stayed
@@ -3103,6 +3256,29 @@ trim_release_idle (mstate av)
       av->trim_clock_time = now;
     }
 
+  /* After yielding partway through a chunk, measure how soon the
+     program came back.  Do this on the very next check, even if the
+     arena still has to earn credit.  Otherwise a wait for credit
+     would look like spare time on a busy thread.  */
+  if (av->trim_partial_end != 0)
+    {
+      uint64_t t;
+      uint32_t room = 0;
+      if (trim_clock (&t) && t > av->trim_partial_end)
+	{
+	  uint64_t away = t - av->trim_partial_end;
+	  /* Only use time left after allowing for a scan on both
+	     sides of the gap.  One late wakeup can be followed by
+	     a short gap as requests catch up.  Require room in
+	     both of the last two gaps before doing extra work.  */
+	  if (away > 2 * TRIM_SCAN_NS)
+	    room = MIN (away - 2 * TRIM_SCAN_NS, TRIM_SCAN_NS);
+	}
+      av->trim_spare = MIN (room, av->trim_previous_spare);
+      av->trim_previous_spare = room;
+      av->trim_partial_end = 0;
+    }
+
   bool first_use = av->trim_delay == 0;
   if (first_use)
     {
@@ -3115,12 +3291,9 @@ trim_release_idle (mstate av)
     }
 
   bool paused = now >= av->trim_credit_time + TRIM_WINDOW;
-  /* Splitting a scan across frees helps when frees come in a burst.
-     When the gap between calls exceeds the time allowed for a whole
-     scan, returning early can leave the pages waiting many times
-     longer.  Use the previous call as a guide, before updating the
-     credit time below.  The clock here is in milliseconds.  */
-  bool busy = now <= av->trim_credit_time + TRIM_SCAN_NS / 1000000;
+  /* Milliseconds since the last release check, before updating
+     trim_credit_time.  */
+  uint64_t gap = now > av->trim_credit_time ? now - av->trim_credit_time : 0;
 
   /* Earn the budget for the time since the last call.  This happens on
      every call, also while the delay is TRIM_DELAY_NEVER, when the
@@ -3190,8 +3363,7 @@ trim_release_idle (mstate av)
       else
 	av->trim_stale_windows = 0;
     }
-  if (probe)
-    trim_measure_fault (av);
+  uint64_t probe_time = probe ? trim_measure_fault (av) : 0;
 
   /* Do not release a batch's pages as it starts reusing them after a
      pause.  Wait for the time the arena needs to earn the fault cost
@@ -3283,17 +3455,8 @@ trim_release_idle (mstate av)
      budget, except for faults beyond the debt that trim_update_delay
      allows.  */
   av->trim_last_release = now;
-  if (av->trim_credit <= 0)
+  if (av->trim_credit <= 0 || probe_time >= TRIM_SCAN_NS)
     return;
-  uint64_t allowance = MIN ((uint64_t) av->trim_credit,
-			    (uint64_t) TRIM_ATTEMPT_MS * 1000
-			    * mp_.trim_overhead);
-  allowance = MIN (allowance, TRIM_SCAN_NS);
-  if (av->trim_scan_left != 0)
-    allowance = MIN (allowance, av->trim_scan_left);
-  av->trim_scan_left = 0;
-  uint64_t batch = allowance;
-
   /* Yield to the caller after about the time it takes to fault in a
      sample.  If finding the next chunk is expensive, allow enough
      work to pay for the search.  trim_search_wait is the time needed
@@ -3301,9 +3464,40 @@ trim_release_idle (mstate av)
   uint64_t slice = MAX ((uint64_t) av->trim_fault_cost * TRIM_SAMPLE_AFTER,
 			(uint64_t) av->trim_search_wait * 1000
 			* mp_.trim_overhead);
+  /* When the preceding scan ran out of time, a free on every
+     clock tick can otherwise keep the credit so close to zero that
+     most of it goes on tiny calls.  Save up for a slice if frees
+     are frequent, or a full scan if they are sparse.  Continue a
+     scan already in progress with the time it has left.  */
+  uint64_t scan = MIN ((uint64_t) TRIM_ATTEMPT_MS * 1000
+		       * mp_.trim_overhead, TRIM_SCAN_NS - probe_time);
+  /* Scale a short slice up to a full scan as frees get further apart.
+     For gaps over one millisecond allow one sample per millisecond,
+     using the more expensive of releasing and faulting in the pages.
+     Bound GAP before multiplying.  */
+  if (gap > 1)
+    {
+      uint64_t release = (uint64_t) av->trim_release_cost * TRIM_SAMPLE_AFTER;
+      uint64_t sample = MAX (slice, release);
+      slice = sample != 0 && gap <= scan / sample ? gap * sample : scan;
+    }
+  bool continuing = av->trim_scan_left != 0;
+  uint64_t step = slice != 0 ? MIN (slice, scan) : scan;
+  /* When there is room for more work, run more steps in this
+     scan without increasing the size of an individual call.  */
+  uint64_t target = MAX (step, MIN (av->trim_spare, scan));
+  if (!continuing && av->trim_backlog && (uint64_t) av->trim_credit < target)
+    return;
+  av->trim_spare = 0;
+  uint64_t allowance = MIN ((uint64_t) av->trim_credit, scan);
+  if (continuing)
+    allowance = MIN (allowance, av->trim_scan_left);
+  av->trim_scan_left = 0;
+  uint64_t batch = allowance;
   uint64_t start;
   uint64_t spent = 0;
   uint64_t madvise_time = 0;
+  bool unfinished = false;
   int looked = 0;
   if (!trim_clock (&start))
     return;
@@ -3346,61 +3540,119 @@ trim_release_idle (mstate av)
 	      || released || freed >= now)
 	    continue;
 
-	  size_t early = 0;
-	  if (now - freed < av->trim_delay)
-	    {
-	      if (!av->trim_trial || av->trim_trial_pages >= TRIM_SAMPLE_AFTER)
-		continue;
-
-	      /* Stop once there are enough pages for a sample.
-		 Count complete pages only, as in release_free_pages.  */
-	      uintptr_t lo = ALIGN_UP ((uintptr_t) p + TRIM_KEEP, ps);
-	      uintptr_t hi = ALIGN_DOWN ((uintptr_t) p + size, ps);
-	      if (hi <= lo)
-		continue;
-	      early = (hi - lo) / ps;
-	    }
+	  bool early = now - freed < av->trim_delay;
+	  if (early && (!av->trim_trial
+			|| av->trim_trial_pages >= TRIM_SAMPLE_AFTER))
+	    continue;
+	  uintptr_t lo = ALIGN_UP ((uintptr_t) p + TRIM_KEEP, ps);
+	  uintptr_t hi = ALIGN_DOWN ((uintptr_t) p + size, ps);
+	  if (hi <= lo)
+	    continue;
+	  bool retry = (trim_record_at (p)->time & TRIM_FLAGS) == TRIM_RETRY;
+	  if (retry && early)
+	    continue;
+	  uintptr_t pos = trim_scan_position (p, lo, hi, ps);
+	  uintptr_t initial = pos;
 
 	  trim_update_spent (start, allowance, &spent);
 	  if (spent >= allowance)
 	    break;
 
-	  /* Include the whole last chunk.  Limit the estimated cost
-	     of reuse to one window and the credit still available.
-	     Actual reuse is charged once, in trim_update_delay.  */
-	  if (early != 0)
+	  /* Admit a trial only if the remaining pages of this chunk
+	     fit.  Count only the steps that succeed.  */
+	  if (early)
 	    {
 	      uint64_t budget = MIN ((uint64_t) av->trim_credit - spent,
 				     (uint64_t) TRIM_WINDOW * 1000
 				     * mp_.trim_overhead);
-	      if (early + av->trim_trial_pages > budget / av->trim_fault_cost)
+	      if ((pos - lo) / ps + av->trim_trial_pages
+		  > budget / av->trim_fault_cost)
 		continue;
 	    }
 
-	  /* If madvise failed, the chunk is tried again later.  The whole
-	     chunk is released at once, even if that takes longer than
-	     what is left of the allowance, see TRIM_MIN_SIZE.  */
-	  uint64_t release_start = spent;
-	  bool ok = release_free_pages (p, size, TRIM_KEEP, ps) > 0;
-	  if (ok)
+	  /* Take pages from the high end.  Recompute the next step
+	     after every call, including the first one on a new arena.  */
+	  while (pos > lo && spent < allowance)
 	    {
-	      trim_record_set (p, freed, true);
-	      if (early != 0)
-		av->trim_trial_pages = MIN (early + av->trim_trial_pages,
+	      uint64_t left = allowance - spent;
+	      /* Allow a first page to correct an expensive observation
+		 only on a new scan.  A continuation already released pages
+		 on the previous free.  Recheck after the bin search.  */
+	      if ((continuing || madvise_time != 0)
+		  && left < av->trim_release_cost)
+		{
+		  allowance = batch = spent;
+		  break;
+		}
+	      /* Prefer finishing a chunk in one call.  If it fits a
+		 fresh step, avoid splitting it just to spend the last
+		 part of this scan.  Also avoid a final call smaller
+		 than a probe unless that would finish the chunk.
+		 Always make progress after an expensive search.  */
+	      size_t remaining = (pos - lo) / ps;
+	      uint32_t pages = trim_release_pages (av, MIN (left, step));
+	      if (remaining > pages && left < step
+		  && madvise_time > spent - madvise_time
+		  && (pages < av->trim_probe_pages
+		      || remaining <= trim_release_pages (av, step)))
+		{
+		  allowance = batch = spent;
+		  break;
+		}
+	      pages = MIN (pages, remaining);
+	      uintptr_t page = pos - (size_t) pages * ps;
+	      uint64_t before = spent;
+	      int ok = release_free_pages (p, pos - (uintptr_t) p,
+					   page - (uintptr_t) p, ps);
+	      /* A locked page can reject the same high range on every
+		 scan.  Let the next scan try below it.  Keep the cursor
+		 separate from the claim that a suffix was released.  */
+	      bool blocked = ok < 0 && errno == EINVAL;
+	      bool timed = trim_update_spent (start, allowance, &spent);
+	      if (ok <= 0)
+		{
+		  if (blocked && !early && (page > lo || retry))
+		    {
+		      retry = true;
+		      pos = page;
+		    }
+		  break;
+		}
+	      pos = page;
+	      if (!timed)
+		break;
+	      uint64_t elapsed_ns = spent - before;
+	      madvise_time += elapsed_ns;
+	      trim_learn_release (av, pages, elapsed_ns);
+
+	      /* Yield only if the search itself was cheap enough to
+		 make progress on the next free.  */
+	      if (madvise_time >= target
+		  && madvise_time > spent - madvise_time)
+		allowance = MIN (allowance, spent);
+	      if (pos > lo && spent < allowance)
+		trim_update_spent (start, allowance, &spent);
+	    }
+	  if (pos < initial)
+	    {
+	      /* After a pass with a gap, retry from the high end.
+		 Only an uninterrupted pass can mark the chunk released.  */
+	      if (retry && pos > lo)
+		trim_record_progress (p, freed, (hi - pos) / ps, true);
+	      else if (retry)
+		trim_record_set (p, freed, false);
+	      else
+		trim_save_suffix (p, freed, pos, hi);
+	      if (early)
+		av->trim_trial_pages = MIN (av->trim_trial_pages
+					    + (initial - pos) / ps,
 					    TRIM_SAMPLE_AFTER);
 	    }
-	  trim_update_spent (start, allowance, &spent);
-	  /* Failed attempts consume credit but do not indicate more
-	     pages to release.  Count them with the search below.  */
-	  if (ok)
-	    madvise_time += spent - release_start;
-
-	  /* A search that stops at the same already released chunks
-	     on each attempt cannot make progress.  Only yield early
-	     when releasing pages took more time than finding them.  */
-	  if (busy && madvise_time >= slice
-	      && madvise_time > spent - madvise_time)
-	    allowance = MIN (allowance, spent);
+	  if (pos > lo && spent >= allowance)
+	    {
+	      unfinished = pos < initial && !retry;
+	      break;
+	    }
 	}
 
       trim_update_spent (start, allowance, &spent);
@@ -3423,15 +3675,20 @@ trim_release_idle (mstate av)
 
   /* A long scan may span several clock ticks.  Wait from its end so
      the next free in the same burst does not immediately start another.  */
+  if (!unfinished)
+    av->trim_previous_spare = 0;
   if (madvise_time != 0)
     {
+      if (unfinished)
+	av->trim_partial_end = start + spent;
       uint64_t done;
       if (trim_now (&done) && done > now)
         av->trim_last_release = done;
     }
   /* No chunk pointers survive the unlock.  Resume at the bin
      selected above, subject to the credit check on the next free.  */
-  if (allowance < batch && spent < batch)
+  if (allowance < batch && spent < batch
+      && batch - spent >= av->trim_release_cost)
     av->trim_scan_left = batch - spent;
   av->trim_release_time += spent;
   av->trim_credit -= spent;
@@ -6050,7 +6307,7 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
      grows into it, for the release of idle free pages.  */
   bool trim_kept = false;
   uint64_t trim_freed = 0;
-  bool trim_released = false;
+  uintptr_t trim_suffix = UINTPTR_MAX;
 
   /* oldmem size */
   if (__glibc_unlikely (chunksize_nomask (oldp) <= CHUNK_HDR_SZ
@@ -6108,9 +6365,22 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
             {
               trim_note_alloc (av, next, nextsize, nb - oldsize);
               if (nextsize - (nb - oldsize) >= TRIM_MIN_SIZE)
-                trim_kept = trim_record_get (chunk_at_offset (next,
-                                                              nb - oldsize),
-                                             &trim_freed, &trim_released);
+                {
+                  mchunkptr rest = chunk_at_offset (next, nb - oldsize);
+                  bool released;
+                  trim_kept = trim_record_get (rest, &trim_freed, &released);
+                  if (trim_kept && released)
+                    trim_suffix = 0;
+                  else if (trim_kept
+                           && (trim_record_at (rest)->time & TRIM_PARTIAL))
+                    {
+                      size_t ps = GLRO (dl_pagesize);
+                      uintptr_t lo = ALIGN_UP ((uintptr_t) rest + TRIM_KEEP, ps);
+                      uintptr_t hi = ALIGN_DOWN ((uintptr_t) next + nextsize,
+                                                 ps);
+                      trim_suffix = trim_prefix_end (rest, lo, hi, ps);
+                    }
+                }
             }
         }
 
@@ -6170,13 +6440,8 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
          give it back its old record.  */
       if (trim_kept && remainder != av->top
           && chunksize (remainder) == remainder_size)
-        {
-          if (trim_released)
-            trim_record_released (av, remainder, remainder_size, trim_freed,
-                                  false);
-          else
-            trim_record_set (remainder, trim_freed, false);
-        }
+        trim_restore_suffix (av, remainder, remainder_size, trim_freed,
+                             trim_suffix);
     }
 
   check_inuse_chunk (av, newp);
@@ -6336,8 +6601,9 @@ mtrim (mstate av, size_t pad)
             int released = release_free_pages (p, size, skip, ps);
             if (released != 0)
               result = 1;
-            if (released > 0 && __glibc_unlikely (trim_enabled ()))
-              trim_note_trimmed (p);
+            if ((released > 0 || (MALLOC_DEBUG && released < 0))
+                && __glibc_unlikely (trim_enabled ()))
+              trim_note_trimmed (p, released > 0);
           }
       }
 

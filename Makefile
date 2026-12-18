@@ -54,6 +54,9 @@ build/%: tests/%.c tests/test.h
 	@mkdir -p build
 	$(CC) -O2 -g -Wall -fno-builtin -pthread -o $@ $< $(LDFLAGS)
 
+# Interpose the clock and madvise only in this test executable.
+build/tst-trim-segments: override LDFLAGS += -Wl,--export-dynamic
+
 # tst-fork-order needs a second library.
 build/libfork-order.so: tests/lib-fork-order.c
 	@mkdir -p build

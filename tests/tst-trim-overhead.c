@@ -43,16 +43,18 @@ main (int argc, char **argv)
   check_hymalloc ();
 
   size_t size = BLOCK_PAGES * getpagesize ();
+  size_t trigger_size = size + getpagesize ();
   char *blocks[NBLOCKS];
   void *guards[NBLOCKS];
 
   /* A small allocation after each block keeps the blocks from merging
-     with each other or with the top chunk.  The last block is only
-     freed to give free a chance to release idle pages.  */
+     with each other or with the top chunk.  Make the trigger larger
+     so it cannot reuse one of the blocks being checked.  */
   for (int i = 0; i < NBLOCKS; i++)
     {
-      blocks[i] = xmalloc (size);
-      memset (blocks[i], 1, size);
+      size_t bytes = i == NBLOCKS - 1 ? trigger_size : size;
+      blocks[i] = xmalloc (bytes);
+      memset (address_of (blocks[i]), 1, bytes);
       guards[i] = xmalloc (16);
     }
   char *addr[NBLOCKS];
@@ -66,16 +68,25 @@ main (int argc, char **argv)
     CHECK (resident_pages (addr[i] + BLOCK_MARGIN,
 			   size - 2 * BLOCK_MARGIN) > 0);
 
-  /* Wait for longer than the longest trim delay.  */
-  sleep (3);
-  free (blocks[NBLOCKS - 1]);
-
-  for (int i = 0; i < NBLOCKS - 1; i++)
+  /* An eligible block may still need several scans.  Give free up to
+     one opportunity per page and require every target page to go.  */
+  CHECK (sleep (3) == 0);
+  void *trigger = blocks[NBLOCKS - 1];
+  uintptr_t expected = (uintptr_t) address_of (trigger);
+  for (int attempt = 1; ; ++attempt)
     {
-      size_t r = resident_pages (addr[i] + BLOCK_MARGIN,
-				 size - 2 * BLOCK_MARGIN);
-      if (r != 0)
-	FAIL ("block %d still has %zu resident pages", i, r);
+      free (trigger);
+      size_t left = 0;
+      for (int i = 0; i < NBLOCKS - 1; ++i)
+        left += resident_pages (addr[i] + BLOCK_MARGIN,
+                                size - 2 * BLOCK_MARGIN);
+      if (left == 0)
+        break;
+      if (attempt == (NBLOCKS - 1) * BLOCK_PAGES)
+        FAIL ("%zu pages still resident after %d frees", left, attempt);
+      trigger = xmalloc (trigger_size);
+      CHECK ((uintptr_t) trigger == expected);
+      CHECK (usleep (10000) == 0);
     }
 
   /* The released memory can be used again.  */
