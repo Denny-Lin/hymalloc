@@ -41,12 +41,35 @@ jobs:
           make libhymalloc.so
           make -C last libhymalloc.so
           cp last/libhymalloc.so same.so
+          # Half and twice as many places, and the start of the block also at
+          # different places of its page.
+          variant () {
+            mkdir -p "variants/$1"
+            cp -R Makefile src "variants/$1"
+            python3 - "variants/$1/src/glibc/malloc/malloc.c" "${@:2}" << 'END'
+          import sys
+          from pathlib import Path
+          file = Path(sys.argv[1])
+          text = file.read_text()
+          for old, new, times in zip(*[iter(sys.argv[2:])] * 3):
+              assert text.count(old) == int(times), (old, text.count(old))
+              text = text.replace(old, new)
+          file.write_text(text)
+          END
+            make -C "variants/$1" libhymalloc.so > /dev/null
+          }
+          variant half '% (*size / 64 / pagesize)' '% (*size / 128 / pagesize)' 1
+          variant twice '% (*size / 64 / pagesize)' '% (*size / 32 / pagesize)' 1
+          variant line '	size = whole;' '	{ size = whole; padding += -((uintptr_t) mm + pagesize) % heap_huge_page () / pagesize * 64 % pagesize; }' 1 \
+            '      || __glibc_unlikely (!powerof2 (mem & (pagesize - 1))))' '      || (mem & 15) != 0)' 2
           gcc -O2 -Wall -Wextra -Werror -o blocks bench/why/blocks.c
       # "same" is the same version as "last": what differs between them is noise.
       - name: Large blocks
         run: |
-          python3 bench/why/blocks.py ./blocks 10 77${{ matrix.machine }} \
+          python3 bench/why/blocks.py ./blocks 10 78${{ matrix.machine }} \
             new=libhymalloc.so last=last/libhymalloc.so same=same.so \
+            half=variants/half/libhymalloc.so twice=variants/twice/libhymalloc.so \
+            line=variants/line/libhymalloc.so \
             > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
       - uses: actions/upload-artifact@v7
         if: always()
