@@ -21,14 +21,13 @@ jobs:
       fail-fast: false
       max-parallel: 5  # with the tests at the same time, 10
       matrix:
-        set: [blocks]
-        machine: [1, 2, 3, 4, 5, 6]
+        set: [always, madvise]  # when Linux uses huge pages
+        machine: [1, 2, 3, 4]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         exclude:  # the processors differ more on x86-64
+          - {os: ubuntu-24.04-arm, machine: 2}
           - {os: ubuntu-24.04-arm, machine: 3}
           - {os: ubuntu-24.04-arm, machine: 4}
-          - {os: ubuntu-24.04-arm, machine: 5}
-          - {os: ubuntu-24.04-arm, machine: 6}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -41,38 +40,17 @@ jobs:
         run: |
           mkdir out
           lscpu | tee out/machine
-          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          echo ${{ matrix.set }} | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
           uname -r | tee -a out/machine
           make libhymalloc.so
           make -C last libhymalloc.so
           cp last/libhymalloc.so same.so
-          # Is there a difference if the places are closer together or farther apart?
-          variant () {
-            mkdir -p "variants/$1"
-            cp -R Makefile src "variants/$1"
-            python3 - "variants/$1/src/glibc/malloc/malloc.c" "${@:2}" << 'END'
-          import sys
-          from pathlib import Path
-          file = Path(sys.argv[1])
-          text = file.read_text()
-          for old, new, times in zip(*[iter(sys.argv[2:])] * 3):
-              assert text.count(old) == int(times), (old, text.count(old))
-              text = text.replace(old, new)
-          file.write_text(text)
-          END
-            make -C "variants/$1" libhymalloc.so > /dev/null
-          }
-          for i in 1 3 5 9; do
-            variant step$i 'MMAP_STEP (17 * 64)' "MMAP_STEP ($i * 64)" 1
-          done
           gcc -O2 -Wall -Wextra -Werror -o blocks bench/why/blocks.c
       # "same" is the same version as "last": what differs between them is noise.
       - name: Large blocks
         run: |
-          python3 bench/why/blocks.py ./blocks 8 80${{ matrix.machine }} \
+          python3 bench/why/blocks.py ./blocks 10 81${{ matrix.machine }} \
             new=libhymalloc.so last=last/libhymalloc.so same=same.so \
-            step1=variants/step1/libhymalloc.so step3=variants/step3/libhymalloc.so \
-            step5=variants/step5/libhymalloc.so step9=variants/step9/libhymalloc.so \
             > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
       - uses: actions/upload-artifact@v7
         if: always()

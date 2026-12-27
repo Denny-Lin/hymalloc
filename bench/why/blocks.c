@@ -4,6 +4,9 @@
 
    blocks LOAD BYTES COUNT TIMES
    fill    TIMES times: get COUNT blocks, write all of each, free them
+   part    the same, but write only the first 100000 bytes of each
+   grow    TIMES times: COUNT times make a block of BYTES a quarter larger and
+	   write that, free it
    sum     get and write COUNT blocks; TIMES times: add up the first word of
 	   each, then the second of each, and so on
    random  the same with words at random places, TIMES million in all
@@ -32,14 +35,14 @@ now (void)
 }
 
 static void
-get (size_t bytes, int count)
+get (size_t bytes, size_t written, int count)
 {
   for (int i = 0; i < count; i++)
     {
       block[i] = malloc (bytes);
       if (block[i] == NULL)
 	abort ();
-      memset (block[i], i + 1, bytes);
+      memset (block[i], i + 1, written);
     }
 }
 
@@ -68,10 +71,27 @@ main (int argc, char **argv)
   uint64_t sum = 0;
   long huge = 0;
   double start = now ();
-  if (strcmp (argv[1], "fill") == 0)
+  if (strcmp (argv[1], "grow") == 0)
     for (int t = 0; t < times; t++)
       {
-	get (bytes, count);
+	size_t size = bytes;
+	char *p = malloc (size);
+	for (int i = 0; p != NULL && i < count; i++)
+	  {
+	    size_t more = size / 4;
+	    p = realloc (p, size + more);
+	    if (p != NULL)
+	      memset (p + size, i + 1, more);
+	    size += more;
+	  }
+	if (p == NULL)
+	  abort ();
+	free (p);
+      }
+  else if (strcmp (argv[1], "fill") == 0 || strcmp (argv[1], "part") == 0)
+    for (int t = 0; t < times; t++)
+      {
+	get (bytes, argv[1][0] == 'p' ? 100000 : bytes, count);
 	if (t == 0)
 	  {
 	    double before = now ();
@@ -83,7 +103,7 @@ main (int argc, char **argv)
       }
   else
     {
-      get (bytes, count);
+      get (bytes, bytes, count);
       huge = huge_kb ();
       start = now ();
       if (strcmp (argv[1], "sum") == 0)

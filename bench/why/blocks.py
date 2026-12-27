@@ -21,7 +21,8 @@ arms = [(name, os.path.abspath(lib)) for name, lib in arms]
 # 8000000: 1000 rows and columns of double.  33177600: a picture of 3840 x 2160.
 loads = [('fill', 4 * M, 64, 1), ('fill', 8000000, 32, 1),
          ('fill', 33177600, 1, 40), ('fill', 40 * M, 1, 20),
-         ('fixed', 4 * M, 8, 10)]
+         ('fixed', 4 * M, 8, 10), ('part', 4 * M, 64, 10),
+         ('grow', 4 * M, 16, 3)]
 # Each reads about 512 MiB.
 loads += [('sum', size, n, max(1, round(512 * M / size / n)))
           for size, n in [(4 * M, 8), (4 * M, 16), (4 * M, 32), (4 * M, 64),
