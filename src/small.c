@@ -343,18 +343,41 @@ small_unlock (hymalloc_lock_t *lock)
     hymalloc_unlock (lock);
 }
 
-/* The class of blocks for BYTES, from 1 to SMALL_MAX.  Up to 128 bytes, which
-   most blocks have, there is one for every 16.  The rest would give the same for
-   them, but what comes next has to wait for it.  With a branch, the processor
-   goes on with what it expects: cfrac takes up to 2.7% less time.
-   TO LEARN: 128 is not possible: it follows from the sizes of the classes, see
-   small_setup.  */
+/* The classes of blocks of up to SMALL_TABLE bytes, one for every 16 bytes.  To
+   compute them takes instructions of which each waits for the one before, and
+   malloc waits for all of them.
+   TO LEARN: the size of the table.  An estimate: 256 bytes are four lines of the
+   cache on most machines, of which a program only uses those with its sizes, and
+   few programs often allocate larger blocks.  For those with sizes on both sides
+   of the limit, the processor has to guess whether the table is used: a limit of
+   128 bytes, without a table, made larson 2 to 3% slower.  A table for 1024
+   bytes was about as good.  From: how many blocks are larger, and how often the
+   lines are not in the cache.  */
+#define SMALL_TABLE 4096
+#define SMALL_1(c) (c)
+#define SMALL_2(c) SMALL_1 (c), SMALL_1 (c)
+#define SMALL_4(c) SMALL_2 (c), SMALL_2 (c)
+#define SMALL_8(c) SMALL_4 (c), SMALL_4 (c)
+#define SMALL_16(c) SMALL_8 (c), SMALL_8 (c)
+#define SMALL_NEXT_8(times, c) \
+  times (c), times ((c) + 1), times ((c) + 2), times ((c) + 3), \
+  times ((c) + 4), times ((c) + 5), times ((c) + 6), times ((c) + 7)
+static const uint8_t small_table[] __attribute__ ((aligned (64))) =
+{
+  SMALL_NEXT_8 (SMALL_1, 0), SMALL_NEXT_8 (SMALL_1, 8),
+  SMALL_NEXT_8 (SMALL_2, 16), SMALL_NEXT_8 (SMALL_4, 24),
+  SMALL_NEXT_8 (SMALL_8, 32), SMALL_NEXT_8 (SMALL_16, 40)
+};
+_Static_assert (sizeof small_table == SMALL_TABLE / 16,
+		"small_table does not fit SMALL_TABLE");
+
+/* The class of blocks for BYTES, from 1 to SMALL_MAX.  */
 static __always_inline unsigned int
 small_class (size_t bytes)
 {
   size_t n = bytes - 1;
-  if (__glibc_likely (n < 128))
-    return n >> 4;
+  if (__glibc_likely (n < SMALL_TABLE))
+    return small_table[n >> 4];
   unsigned int shift = 60 - __builtin_clzl (n);
   return ((shift - 4) << 3) + (n >> shift);
 }
