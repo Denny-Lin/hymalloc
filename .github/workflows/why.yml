@@ -22,11 +22,8 @@ jobs:
       max-parallel: 6  # with the tests at the same time, 10
       matrix:
         set: [work]
-        machine: [1, 2, 3]
+        machine: [1, 2]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        include:
-          - {set: quiet, machine: 1, os: ubuntu-24.04}
-          - {set: quiet, machine: 1, os: ubuntu-24.04-arm}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -45,7 +42,7 @@ jobs:
           path: previous
       - uses: actions/checkout@v7
         with:
-          ref: e74b4453c7f17f2baefd40eb0a2768a181407abb
+          ref: c4b49f7b240837b1938ae1fbce6ae484aac715c3
           path: last
       - uses: actions/checkout@v7
         with:
@@ -71,27 +68,15 @@ jobs:
       - name: The slowest calls
         if: matrix.set == 'work'
         run: python3 bench/why/why.py . work now=libhymalloc.so last=last/libhymalloc.so last2=last/libhymalloc.so old=old/libhymalloc.so | tee out/why
-      # Without the thread of the system that puts huge pages together, and with
-      # it: it fills memory that was given back again, one program after another.
-      - name: Memory that goes back
-        if: matrix.set == 'quiet'
+      - name: Do the new tests notice what they are for
         run: |
-          gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o quiet bench/why/quiet.c
-          huge=/sys/kernel/mm/transparent_hugepage/khugepaged
-          for together in 0 1; do
-            echo $together | sudo tee $huge/defrag
-            echo "together $together: huge pages put together before: $(cat $huge/pages_collapsed)" >> out/quiet
-            for args in "8 1000" "8 100" "8 10"; do
-              for lib in new last before; do
-                case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
-                { r=$(LD_PRELOAD=$PWD/$so ./quiet $args 305); echo "$together $args $lib: $r" >> out/quiet; } &
-              done
+          make build/tst-small-learn
+          for lib in new last before; do
+            case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
+            for test in rest one_arena; do
+              LD_PRELOAD=$PWD/$so build/tst-small-learn $test > out/$test-$lib 2>&1 && echo "$test $lib: passes" || echo "$test $lib: fails: $(cat out/$test-$lib)"
             done
-            wait
-            echo "together $together: huge pages put together after: $(cat $huge/pages_collapsed)" >> out/quiet
-          done
-          echo "threads rate library: MiB at the peak, when quiet, and every 10 s"
-          cat out/quiet
+          done | tee out/tests
       - uses: actions/upload-artifact@v7
         if: always()
         with:
