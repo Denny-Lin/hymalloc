@@ -19,9 +19,9 @@ jobs:
     name: ${{ matrix.set }}, ${{ matrix.os }}, machine ${{ matrix.machine }}
     strategy:
       fail-fast: false
-      max-parallel: 4  # leaves room for other projects of the account
+      max-parallel: 6  # with the tests at the same time, 10
       matrix:
-        set: [quiet]
+        set: [quiet, work]
         machine: [1, 2]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
@@ -42,6 +42,10 @@ jobs:
           path: previous
       - uses: actions/checkout@v7
         with:
+          ref: e74b4453c7f17f2baefd40eb0a2768a181407abb
+          path: last
+      - uses: actions/checkout@v7
+        with:
           repository: daanx/mimalloc-bench
           ref: 79054440fe3de71e812dd53fbdae2d294cc96c67
           path: mimalloc-bench
@@ -55,17 +59,32 @@ jobs:
           make -C old libhymalloc.so
           make -C before libhymalloc.so
           make -C previous libhymalloc.so
+          make -C last libhymalloc.so
           sh bench/programs/build.sh mimalloc-bench/bench bin
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
       # Uses are remembered for one to two minutes, and nothing goes back before.
       # Two at a time, so that the memory of the machine is enough.
+      - name: The slowest calls
+        if: matrix.set == 'work'
+        run: python3 bench/why/why.py . work now=libhymalloc.so last=last/libhymalloc.so before=before/libhymalloc.so old=old/libhymalloc.so | tee out/why
+      - name: Does the new test notice what it is for
+        if: matrix.set == 'work'
+        run: |
+          make build/tst-small-learn
+          for lib in new last; do
+            case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
+            for test in rest sizes; do
+              LD_PRELOAD=$PWD/$so build/tst-small-learn $test > out/$test-$lib 2>&1 && echo "$test $lib: passes" || echo "$test $lib: fails: $(cat out/$test-$lib)"
+            done
+          done | tee out/tests
       - name: Memory that goes back
+        if: matrix.set == 'quiet'
         run: |
           gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o quiet bench/why/quiet.c
           for pair in "8 1000,8 10" "8 100,16 1000"; do
             for args in "${pair%,*}" "${pair#*,}"; do
-              for lib in new previous before old; do
-                case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
+              for lib in new again last previous before; do
+                case $lib in new|again) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
                 { r=$(LD_PRELOAD=$PWD/$so ./quiet $args 240); echo "$args $lib: $r" >> out/quiet; } &
               done
             done
