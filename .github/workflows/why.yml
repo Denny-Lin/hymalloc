@@ -19,11 +19,11 @@ jobs:
     name: ${{ matrix.set }}, ${{ matrix.os }}, machine ${{ matrix.machine }}
     strategy:
       fail-fast: false
-      max-parallel: 8  # leaves room for other projects of the account
+      max-parallel: 4  # leaves room for other projects of the account
       matrix:
-        set: [class]
-        machine: [1, 2, 3, 4, 5, 6, 7, 8]
-        os: [ubuntu-24.04]
+        set: [quiet]
+        machine: [1, 2]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -34,8 +34,12 @@ jobs:
           path: old
       - uses: actions/checkout@v7
         with:
-          ref: 6f8bc0b6bb9b4565704fddc07754ee1e0eccc0a6
+          ref: 05bb211fe2e940f10f69b829d6afdd76c317ea3f
           path: before
+      - uses: actions/checkout@v7
+        with:
+          ref: d5fbcc3d233f420562fa08d2b0413d9e89017e45
+          path: previous
       - uses: actions/checkout@v7
         with:
           repository: daanx/mimalloc-bench
@@ -50,13 +54,30 @@ jobs:
           make libhymalloc.so
           make -C old libhymalloc.so
           make -C before libhymalloc.so
+          make -C previous libhymalloc.so
           sh bench/programs/build.sh mimalloc-bench/bench bin
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
-      - name: Versions of small.c
+      - name: The slowest calls
+        run: python3 bench/why/why.py . work now=libhymalloc.so previous=previous/libhymalloc.so before=before/libhymalloc.so old=old/libhymalloc.so | tee out/why
+      - name: Memory that goes back
         run: |
-          python3 bench/why/versions.py ${{ matrix.set }} . bin mimalloc-bench/bench out \
-              old=old/libhymalloc.so before=before/libhymalloc.so ||
-            { tail -20 out/errors out/calls/errors; exit 1; }
+          gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o quiet bench/why/quiet.c
+          echo "library threads rate: MiB at the peak, when quiet, at the end; seconds until a half and three quarters are gone" | tee out/quiet
+          for args in "8 1000 60" "8 100 60" "8 10 60" "16 1000 60"; do
+            for lib in new previous before old; do
+              case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
+              { echo "$lib $args: $(LD_PRELOAD=$PWD/$so ./quiet $args)" >> out/quiet; } &
+            done
+            wait
+          done
+          cat out/quiet
+      - name: Does the new test notice what the review has found
+        run: |
+          make build/tst-small-learn
+          for lib in new previous before; do
+            case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
+            LD_PRELOAD=$PWD/$so build/tst-small-learn rest > out/rest-$lib 2>&1 && echo "$lib: passes" || echo "$lib: fails: $(cat out/rest-$lib)"
+          done | tee out/rest
       - uses: actions/upload-artifact@v7
         if: always()
         with:
