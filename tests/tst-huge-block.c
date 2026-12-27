@@ -125,7 +125,10 @@ whole (size_t bytes)
 static size_t
 offset (void *mem)
 {
-  return ((size_t *) mem)[-2];
+  /* The compiler knows that this is not part of the block.  */
+  size_t *p = mem;
+  __asm__ ("" : "+r" (p));
+  return p[-2];
 }
 
 /* All that is mapped for a block.  */
