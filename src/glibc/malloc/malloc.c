@@ -1639,7 +1639,8 @@ unlink_chunk (mstate av, mchunkptr p)
    after one that read the clock, see trim_release_idle.  */
 /* TO LEARN: used by line_after_free and small.c too: calls to skip at most
    before the next look at the clock.  An estimate: how many are skipped is
-   learned from whether the clock has gone on, and this is only the limit.  */
+   learned from whether the clock has gone on, in small.c also from how far, see
+   SMALL_READS, and this is only the limit.  */
 #define TRIM_SKIP_MAX     256
 /* The budget that an arena has not spent is kept, up to the budget of
    this many windows, so that the memory freed after a peak is released

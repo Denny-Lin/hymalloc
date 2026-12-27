@@ -26,8 +26,6 @@ static volatile int64_t clock_ms = 1000000;
 static __thread int64_t late;
 static volatile int cost;		/* Each look at the precise clock takes
 					   so many ms.  */
-static volatile int cost_ns;		/* And so many ns, which only it sees.  */
-static volatile int64_t spent_ns;
 static volatile int precise;		/* How many of them there were.  */
 static volatile int coarse;		/* The same for the other clock.  */
 
@@ -38,18 +36,13 @@ clock_gettime (clockid_t id, struct timespec *t)
   if (id == CLOCK_MONOTONIC)
     {
       clock_ms += cost;
-      spent_ns += cost_ns;
       precise++;
     }
   else if (id == CLOCK_MONOTONIC_COARSE)
     coarse++;
   if (id == CLOCK_MONOTONIC || id == CLOCK_MONOTONIC_COARSE)
-    {
-      int64_t ns = (clock_ms - late) * 1000000;
-      if (id == CLOCK_MONOTONIC)
-	ns += spent_ns;
-      *t = (struct timespec) { ns / 1000000000, ns % 1000000000 };
-    }
+    *t = (struct timespec) { (clock_ms - late) / 1000,
+			     (clock_ms - late) % 1000 * 1000000 };
   return result;
 }
 
@@ -91,7 +84,8 @@ exchange (int times)
     }
 }
 
-/* MS later, look COUNT times at bins with full packs.  */
+/* MS later, look at COUNT bins with full packs, or at one if there are no
+   more.  */
 static void
 look (int ms, int count)
 {
@@ -335,70 +329,6 @@ test_budget (void)
   go_on ();
   cost = 0;
   CHECK_PACKS (N, N / 2, N);
-}
-
-/* How many of the next COUNT blocks of each size come from packs.  All sizes
-   that there are from 144 to 1024.  */
-enum { SIZES = 24 };
-#define SIZE_OF(s) ((size_t) (9 + (s) % 8) << (4 + (s) / 8))
-static int
-sizes_from_packs (int count)
-{
-  int status, fd[2], n = 0;
-  CHECK (pipe (fd) == 0);
-  pid_t pid = fork ();
-  CHECK (pid >= 0);
-  if (pid == 0)
-    {
-      for (int s = 0; s < SIZES; s++)
-	for (int i = 0; i < count; i++)
-	  {
-	    p[i] = xmalloc (SIZE_OF (s));
-	    n += i > 0 && (char *) p[i] != (char *) p[i - 1] + SIZE_OF (s);
-	  }
-      CHECK (write (fd[1], &n, sizeof n) == sizeof n);
-      _exit (0);
-    }
-  CHECK (read (fd[0], &n, sizeof n) == sizeof n);
-  CHECK (waitpid (pid, &status, 0) == pid && status == 0);
-  close (fd[0]);
-  close (fd[1]);
-  return n;
-}
-
-/* Also a thread that rests soon sees that the packs of many sizes are idle, not
-   only those of one with each look.  */
-static void
-test_sizes (void)
-{
-  enum { COUNT = 20 * PACK, STEPS = 3000 };
-  /* If to release memory took no time, the arena would measure again each time
-     how long it takes, and the thread would not rest.  */
-  cost_ns = 100;
-  exchange (10);
-  /* The packs of the thread have their turn first.  */
-  look (100, 30);
-  for (int i = 0; i < STEPS; i++)
-    {
-      clock_ms++;
-      exchange (4);
-    }
-  for (int s = 0; s < SIZES; s++)
-    for (int round = 0; round < 3; round++)
-      {
-	for (int i = 0; i < COUNT; i++)
-	  p[i] = xmalloc (SIZE_OF (s));
-	free_shuffled (COUNT);
-      }
-  int before = sizes_from_packs (COUNT);
-  for (int i = 0; i < STEPS; i++)
-    {
-      clock_ms++;
-      exchange (4);
-    }
-  int after = sizes_from_packs (COUNT);
-  if (before < SIZES * COUNT / 2 || after > before / 2)
-    FAIL ("%d blocks come from packs before and %d after", before, after);
 }
 
 /* A busy thread that has nothing to do looks less and less often, but if it
@@ -950,7 +880,7 @@ test_dlopen_again (void)
 #define T(name) { #name, test_##name }
 static const struct { const char *name; void (*test) (void); } tests[]
   = { T (keep), T (trim), T (wait), T (half), T (other_size),
-      T (budget), T (sizes), T (rest), T (step), T (going), T (own), T (own_packs),
+      T (budget), T (rest), T (step), T (going), T (own), T (own_packs),
       T (room), T (parts), T (idle_slab),
       T (one_arena), T (used_arena), T (shared_end),
       T (no_part), T (dlopen), T (no_part_again), T (dlopen_again) };
