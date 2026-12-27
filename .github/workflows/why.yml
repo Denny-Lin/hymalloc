@@ -22,8 +22,13 @@ jobs:
       max-parallel: 5  # with the tests at the same time, 10
       matrix:
         set: [blocks]
-        machine: [1, 2, 3, 4]
+        machine: [1, 2, 3, 4, 5, 6]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        exclude:  # the processors differ more on x86-64
+          - {os: ubuntu-24.04-arm, machine: 3}
+          - {os: ubuntu-24.04-arm, machine: 4}
+          - {os: ubuntu-24.04-arm, machine: 5}
+          - {os: ubuntu-24.04-arm, machine: 6}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -57,15 +62,17 @@ jobs:
           END
             make -C "variants/$1" libhymalloc.so > /dev/null
           }
-          variant step9 'MMAP_STEP (17 * 64)' 'MMAP_STEP (9 * 64)' 1
-          variant step33 'MMAP_STEP (17 * 64)' 'MMAP_STEP (33 * 64)' 1
+          for i in 1 3 5 9; do
+            variant step$i 'MMAP_STEP (17 * 64)' "MMAP_STEP ($i * 64)" 1
+          done
           gcc -O2 -Wall -Wextra -Werror -o blocks bench/why/blocks.c
       # "same" is the same version as "last": what differs between them is noise.
       - name: Large blocks
         run: |
-          python3 bench/why/blocks.py ./blocks 10 79${{ matrix.machine }} \
+          python3 bench/why/blocks.py ./blocks 8 80${{ matrix.machine }} \
             new=libhymalloc.so last=last/libhymalloc.so same=same.so \
-            step9=variants/step9/libhymalloc.so step33=variants/step33/libhymalloc.so \
+            step1=variants/step1/libhymalloc.so step3=variants/step3/libhymalloc.so \
+            step5=variants/step5/libhymalloc.so step9=variants/step9/libhymalloc.so \
             > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
       - uses: actions/upload-artifact@v7
         if: always()
