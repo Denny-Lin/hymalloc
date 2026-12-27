@@ -26,6 +26,8 @@ static volatile int64_t clock_ms = 1000000;
 static __thread int64_t late;
 static volatile int cost;		/* Each look at the precise clock takes
 					   so many ms.  */
+static volatile int cost_ns;		/* And so many ns, which only it sees.  */
+static volatile int64_t spent_ns;
 static volatile int precise;		/* How many of them there were.  */
 static volatile int coarse;		/* The same for the other clock.  */
 
@@ -36,13 +38,18 @@ clock_gettime (clockid_t id, struct timespec *t)
   if (id == CLOCK_MONOTONIC)
     {
       clock_ms += cost;
+      spent_ns += cost_ns;
       precise++;
     }
   else if (id == CLOCK_MONOTONIC_COARSE)
     coarse++;
   if (id == CLOCK_MONOTONIC || id == CLOCK_MONOTONIC_COARSE)
-    *t = (struct timespec) { (clock_ms - late) / 1000,
-			     (clock_ms - late) % 1000 * 1000000 };
+    {
+      int64_t ns = (clock_ms - late) * 1000000;
+      if (id == CLOCK_MONOTONIC)
+	ns += spent_ns;
+      *t = (struct timespec) { ns / 1000000000, ns % 1000000000 };
+    }
   return result;
 }
 
@@ -364,7 +371,10 @@ sizes_from_packs (int count)
 static void
 test_sizes (void)
 {
-  enum { COUNT = 20 * PACK, STEPS = 2000 };
+  enum { COUNT = 20 * PACK, STEPS = 3000 };
+  /* If to release memory took no time, the arena would measure again each time
+     how long it takes, and the thread would not rest.  */
+  cost_ns = 100;
   exchange (10);
   /* The packs of the thread have their turn first.  */
   look (100, 30);
@@ -738,7 +748,7 @@ test_idle_slab (void)
 /* The memory of one arena goes back in small steps, one soon after the other,
    also if there are many others that have none, and nobody uses them, or if
    somebody still frees a block each second.  */
-enum { WAITING = 8, BLOCKS = 400, LARGE = 100 << 10 };
+enum { WAITING = 8, BLOCKS = 600, LARGE = 100 << 10 };
 static char *large[BLOCKS];
 
 static size_t
