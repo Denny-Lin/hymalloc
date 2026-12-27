@@ -38,11 +38,11 @@ jobs:
           path: before
       - uses: actions/checkout@v7
         with:
-          ref: d5fbcc3d233f420562fa08d2b0413d9e89017e45
+          ref: c4b49f7b240837b1938ae1fbce6ae484aac715c3
           path: previous
       - uses: actions/checkout@v7
         with:
-          ref: c4b49f7b240837b1938ae1fbce6ae484aac715c3
+          ref: aa2f07830384298b4e3a21d67574467ce449acfa
           path: last
       - uses: actions/checkout@v7
         with:
@@ -71,9 +71,9 @@ jobs:
       - name: Do the new tests notice what they are for
         run: |
           make build/tst-small-learn
-          for lib in new last before; do
+          for lib in new last previous before; do
             case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
-            for test in rest one_arena; do
+            for test in rest sizes one_arena used_arena; do
               LD_PRELOAD=$PWD/$so build/tst-small-learn $test > out/$test-$lib 2>&1 && echo "$test $lib: passes" || echo "$test $lib: fails: $(cat out/$test-$lib)"
             done
           done | tee out/tests
