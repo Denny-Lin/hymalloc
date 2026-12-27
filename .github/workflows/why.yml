@@ -21,9 +21,12 @@ jobs:
       fail-fast: false
       max-parallel: 6  # with the tests at the same time, 10
       matrix:
-        set: [quiet]
-        machine: [1, 2]
+        set: [work]
+        machine: [1, 2, 3]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - {set: quiet, machine: 1, os: ubuntu-24.04}
+          - {set: quiet, machine: 1, os: ubuntu-24.04-arm}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -64,30 +67,31 @@ jobs:
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
       # Uses are remembered for one to two minutes, and nothing goes back before.
       # Two at a time, so that the memory of the machine is enough.
-      - name: Does the new test notice what it is for
-        run: |
-          make build/tst-small-learn
-          for lib in new last; do
-            case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
-            for test in rest sizes; do
-              LD_PRELOAD=$PWD/$so build/tst-small-learn $test > out/$test-$lib 2>&1 && echo "$test $lib: passes" || echo "$test $lib: fails: $(cat out/$test-$lib)"
-            done
-          done | tee out/tests
-      # Each version twice at the same time, to show how much differs by chance.
+      # Two versions twice, to show how much differs by chance.
+      - name: The slowest calls
+        if: matrix.set == 'work'
+        run: python3 bench/why/why.py . work now=libhymalloc.so last=last/libhymalloc.so last2=last/libhymalloc.so old=old/libhymalloc.so | tee out/why
+      # Without the thread of the system that puts huge pages together, and with
+      # it: it fills memory that was given back again, one program after another.
       - name: Memory that goes back
+        if: matrix.set == 'quiet'
         run: |
           gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o quiet bench/why/quiet.c
-          for args in "8 1000" "8 100"; do
-            for lib in new last before; do
-              case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
-              for i in 1 2; do
-                { r=$(LD_PRELOAD=$PWD/$so ./quiet $args 485); echo "$args $lib: $r" >> out/quiet; } &
+          huge=/sys/kernel/mm/transparent_hugepage/khugepaged
+          for together in 0 1; do
+            echo $together | sudo tee $huge/defrag
+            echo "together $together: huge pages put together before: $(cat $huge/pages_collapsed)" >> out/quiet
+            for args in "8 1000" "8 100" "8 10"; do
+              for lib in new last before; do
+                case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
+                { r=$(LD_PRELOAD=$PWD/$so ./quiet $args 305); echo "$together $args $lib: $r" >> out/quiet; } &
               done
             done
+            wait
+            echo "together $together: huge pages put together after: $(cat $huge/pages_collapsed)" >> out/quiet
           done
-          wait
           echo "threads rate library: MiB at the peak, when quiet, and every 10 s"
-          sort -n out/quiet
+          cat out/quiet
       - uses: actions/upload-artifact@v7
         if: always()
         with:
