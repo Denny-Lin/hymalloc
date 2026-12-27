@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 #
 # build.sh SOURCE BIN: build the programs of mimalloc-bench, whose folder
-# bench is SOURCE, and the two helpers of run.py into BIN.
+# bench is SOURCE, and the helpers of run.py and calls.py into BIN.
 
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -11,6 +11,8 @@ mkdir -p "$2"
 bin=$(cd "$2" && pwd)
 gcc -O2 -Wall -Wextra -Werror -static -o "$bin/one" "$here/one.c"
 gcc -O2 -Wall -Wextra -Werror -o "$bin/prep" "$here/prep.c"
+gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o "$bin/calls" \
+  "$here/calls.c"
 cd "$1"
 # Build, as in bench/CMakeLists.txt of mimalloc-bench.
 flags="-O3 -DNDEBUG -w"

@@ -1,0 +1,104 @@
+# Measures throughput and the time of single calls on several machines at once.
+# "new" is this branch.  "same" is the same file again: what differs between
+# them is noise, and tells how small a difference can be seen.  "large" is an
+# earlier commit that placed some large mapped blocks so that all but their first
+# page starts at the boundary of a huge page, and "old" is v0.3.0.
+name: timing
+
+on:
+  push:
+    branches: [base-test]
+    paths: [bench/programs/**, .github/workflows/timing.yml]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # with pipefail
+
+jobs:
+  machine:
+    name: ${{ matrix.os }}, machine ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      max-parallel: 10  # leaves room for other projects of the account
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        machine: [1, 2, 3, 4, 5]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: v0.3.0
+          path: old
+      - uses: actions/checkout@v7
+        with:
+          ref: b9871c943174abadddea2fbd9cfb1a3daa7c1aa8
+          path: large
+      - uses: actions/checkout@v7
+        with:
+          repository: daanx/mimalloc-bench
+          ref: 79054440fe3de71e812dd53fbdae2d294cc96c67
+          path: mimalloc-bench
+      - name: Show the machine
+        run: |
+          mkdir out
+          { lscpu; free -m; uname -r; gcc --version | head -1; getconf PAGESIZE; } | tee out/machine
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+      - name: Look for hardware counters
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          gcc -O2 -Wall -Wextra -Werror -o counters bench/programs/counters.c
+          ./counters | tee out/counters
+      - name: Build
+        run: |
+          make libhymalloc.so
+          make -C old libhymalloc.so
+          make -C large libhymalloc.so
+          sh bench/programs/build.sh mimalloc-bench/bench bin
+          { bin/calls clock 1 1; cat /sys/devices/system/clocksource/clocksource0/current_clocksource; } | tee out/clock
+          sha256sum libhymalloc.so old/libhymalloc.so large/libhymalloc.so | tee out/sums
+      # An even number of rounds, since every second one has the reverse order.
+      - name: Measure
+        run: |
+          python3 bench/programs/run.py mimalloc-bench/bench bin 12 720${{ matrix.machine }} 4 \
+            new=libhymalloc.so same=libhymalloc.so large=large/libhymalloc.so old=old/libhymalloc.so \
+            > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
+      - name: Measure single calls
+        run: |
+          mkdir out/calls
+          python3 bench/programs/calls.py bin 12 730${{ matrix.machine }} \
+            new=libhymalloc.so same=libhymalloc.so large=large/libhymalloc.so old=old/libhymalloc.so \
+            > out/calls/output 2> out/calls/errors || { tail -20 out/calls/errors; exit 1; }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: timing-${{ matrix.os }}-${{ matrix.machine }}
+          path: out
+
+  together:
+    needs: machine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: all
+      - name: Put the machines together
+        run: |
+          { echo '```'
+            for os in ubuntu-24.04 ubuntu-24.04-arm; do
+              echo "=== $os"
+              grep 'Model name' all/timing-$os-[0-9]/machine
+              grep -H . all/timing-$os-[0-9]/counters
+              grep -H . all/timing-$os-[0-9]/clock
+              for arm in same large old; do
+                python3 bench/programs/combine.py $arm new all/timing-$os-[0-9]
+                python3 bench/programs/combine.py $arm new all/timing-$os-[0-9]/calls
+              done
+              python3 bench/programs/combine.py --taken 1 same new all/timing-$os-[0-9]
+            done; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
