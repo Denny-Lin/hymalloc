@@ -114,7 +114,7 @@ check_place (void *mem, size_t bytes)
     size = pages (bytes);
   else
     {
-      if (place (mem) >= size / 64 || place (mem) % (17 * 64) != 0)
+      if (place (mem) >= size / 64 || place (mem) % (9 * 64) != 0)
 	FAIL ("a block of %zu bytes is %zu bytes after the boundary", bytes,
 	      (uintptr_t) mem % huge);
       size += place (mem);

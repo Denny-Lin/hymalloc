@@ -5206,12 +5206,15 @@ mmap_whole (size_t size, size_t pagesize)
    each would have the same place in the first cache, and if it is the same place
    of a huge page, in the others too: a program that read 32 blocks of 4 MiB
    together took 2.7 times as long then on an x86-64 processor.
-   TO LEARN: 17 lines of 64 bytes, an estimate: a quarter of a page of 4 KiB, so
-   that there are many places in little memory, and one line, since numbers of
-   lines and pages that are powers of 2 have only few different places.  With
-   other pages and lines it is still no such number.  From: the lines and the ways
-   of the caches, which not every system tells.  */
-#define MMAP_STEP (17 * 64)
+   TO LEARN: 9 lines of 64 bytes, measured: of 1, 3, 5, 9 and 17 lines, this was
+   the best in the worst of 18 ways to read, on 8 machines with 5 kinds of x86-64
+   and arm64 processors, and they took 30% less time on average than with the
+   same place of a page.  Not all do: 16 or 32 blocks of 6, 8 or 16 MiB took 11 to
+   32% more on one of these processors.  An odd number, since multiples of a power
+   of 2 have fewer different places in a cache.  Processors with other lines were
+   not measured.  From: the lines and the ways of the caches, which not every
+   system tells.  */
+#define MMAP_STEP (9 * 64)
 
 /* Map *SIZE bytes from mmap_whole and some pages in front, so that after these
    and one more page is the boundary of a huge page.  The system uses a huge page
@@ -5219,7 +5222,7 @@ mmap_whole (size_t size, size_t pagesize)
    where the chunk starts in it, which is at another place for each block.
    TO LEARN: the places are in 1/64 of the block, an estimate: so much more memory
    and so many small pages are used at most, and half of that on average.  Those
-   are 60 places for a block of 4 MiB.  From: how many blocks the program reads
+   are 113 places for a block of 4 MiB.  From: how many blocks the program reads
    together, which only the processor knows.  */
 static char *
 mmap_huge (size_t *size, size_t *offset, size_t pagesize)

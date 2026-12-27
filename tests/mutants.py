@@ -24,7 +24,7 @@ MUTANTS = {
     'all blocks start at the same place': (
         '% (*size / 64 / MMAP_STEP) * MMAP_STEP', '* 0'),
     'blocks only differ in whole pages': (
-        '#define MMAP_STEP (17 * 64)', '#define MMAP_STEP 4096'),
+        '#define MMAP_STEP (9 * 64)', '#define MMAP_STEP 4096'),
     'free only knows few starts': (
         '  if (__glibc_unlikely ((block | total_size) & (pagesize - 1)) != 0\n'
         '      || __glibc_unlikely ((mem & MALLOC_ALIGN_MASK) != 0))\n'
