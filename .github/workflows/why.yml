@@ -1,5 +1,5 @@
-# Looks for the causes of what timing.yml has found: what the slowest calls do,
-# and what the processor counts in cfrac.  Not for comparing times.
+# Looks for the causes of what timing.yml has found, with one of the scripts of
+# bench/why at a time.  Not for comparing times with other libraries.
 name: why
 
 on:
@@ -24,8 +24,8 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         machine: [1, 2, 3, 4]
         exclude:
-          - {os: ubuntu-24.04-arm, machine: 3}
-          - {os: ubuntu-24.04-arm, machine: 4}
+          - {os: ubuntu-24.04, machine: 3}
+          - {os: ubuntu-24.04, machine: 4}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -34,10 +34,6 @@ jobs:
         with:
           ref: v0.3.0
           path: old
-      - uses: actions/checkout@v7
-        with:
-          ref: fd7ea63a1505e9fa9943f746935380c0b49477d5
-          path: before
       - uses: actions/checkout@v7
         with:
           repository: daanx/mimalloc-bench
@@ -51,14 +47,10 @@ jobs:
           sudo sysctl -w kernel.perf_event_paranoid=-1
           make libhymalloc.so
           make -C old libhymalloc.so
-          make -C before libhymalloc.so
           sh bench/programs/build.sh mimalloc-bench/bench bin
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
-      - name: Count
-        run: sh bench/why/variants.sh bin mimalloc-bench/bench out old=old/libhymalloc.so | tee out/variants
-      - name: What the slowest calls do
-        if: false
-        run: python3 bench/why/why.py . work now=libhymalloc.so before=before/libhymalloc.so old=old/libhymalloc.so | tee out/why
+      - name: Slabs that start at different places
+        run: sh bench/why/color.sh bin out old/libhymalloc.so
       - uses: actions/upload-artifact@v7
         if: always()
         with:
