@@ -1,14 +1,15 @@
-/* Where a block that has a mapping of its own lies.  If it can use whole huge
-   pages, it starts one page and up to 1/64 of its size before the boundary of
-   one, since the system uses a huge page only if all of it is mapped when it is
-   first written, and each starts at another place.  And that
-   nothing else stays mapped or gets into memory, that it still works if there is
-   just room for the block, and that realloc, calloc, memalign and mallinfo2
-   still fit to it.
+/* Where a block that has a mapping of its own lies.  From 2 MiB on, each starts at
+   another place, in up to 1/64 more.  If the system uses huge pages and the block
+   can use whole ones, that is one page before the boundary of one, since the
+   system uses a huge page only if all of it is mapped when it is first written.
+   And that nothing else stays mapped or gets into memory, that it still works if
+   there is just room for the block, and that realloc, calloc, memalign and
+   mallinfo2 still fit to it.
    Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
    SPDX-License-Identifier: LGPL-2.1-or-later  */
 
 #include "test.h"
+#include <fcntl.h>
 #include <malloc.h>
 #include <pthread.h>
 #include <signal.h>
@@ -76,8 +77,9 @@ mapped_bytes (void)
   return v * page;
 }
 
-/* Bytes that it has in memory.  Not from statm, where some versions of Linux
-   leave out what each CPU has not added yet.  */
+/* Bytes of its own that it has in memory, and not of files: a process gets those
+   of the code it runs 16 pages at a time after fork.  Not from statm, where some
+   versions of Linux leave out what each CPU has not added yet.  */
 static size_t
 in_memory (void)
 {
@@ -87,7 +89,7 @@ in_memory (void)
   if (f == NULL)
     UNSUPPORTED ("the system does not tell what is in memory");
   while (kb == 0 && fgets (line, sizeof line, f) != NULL)
-    sscanf (line, "Rss: %zu", &kb);
+    sscanf (line, "Anonymous: %zu", &kb);
   fclose (f);
   CHECK (kb != 0);
   return kb * 1024;
@@ -542,18 +544,20 @@ main (void)
     UNSUPPORTED ("the blocks have real huge pages");
   page = sysconf (_SC_PAGESIZE);
   huge = 2 << 20;
+  /* Without stdio, which needs blocks itself: with a heap that has memory left,
+     not all blocks of the parts would be mapped.  */
   char mode[64] = "";
-  FILE *f = fopen ("/sys/kernel/mm/transparent_hugepage/enabled", "r");
-  if (f != NULL)
+  int fd = open ("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY);
+  if (fd >= 0)
     {
-      CHECK (fgets (mode, sizeof mode, f) != NULL);
-      fclose (f);
+      CHECK (read (fd, mode, sizeof mode - 1) > 0);
+      close (fd);
     }
   bool asks = tunables != NULL && strstr (tunables, "hugetlb=1") != NULL;
   boundary = page == 4096 && (strstr (mode, "[always]") != NULL
 			      || (asks && strstr (mode, "[madvise]") != NULL));
-  printf ("blocks are %sat the boundaries of huge pages\n",
-	  boundary ? "" : "not ");
+  dprintf (STDOUT_FILENO, "blocks are %sat the boundaries of huge pages\n",
+	   boundary ? "" : "not ");
   /* The parts map up to 40 huge pages at once, though they write less.  */
   void *mapping = malloc (40 * huge);
   if (mapping == NULL)
