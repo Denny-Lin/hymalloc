@@ -500,22 +500,31 @@ memory (void)
 }
 
 /* After a block of up to 32 MiB was freed, the next one is not mapped again,
-   also if whole huge pages would be more than that.  */
+   also if whole huge pages would be more than that.  Each size in a process of its
+   own: what the heap keeps of one can be enough for the other.  */
+static void
+learn_from (size_t n)
+{
+  void *p = malloc (n);
+  CHECK (p != NULL && mallinfo2 ().hblks == 1);
+  free (p);
+  p = malloc (n);
+  CHECK (p != NULL);
+  if (mallinfo2 ().hblks != 0)
+    FAIL ("a block of %zu bytes is mapped again", n);
+  free (p);
+}
+
 static void
 learn (void)
 {
-  const size_t s[] = { 3840 * 2160 * 4, (32 << 20) - 64 };
-  for (int i = 0; i < 2; i++)
-    {
-      void *p = malloc (s[i]);
-      CHECK (p != NULL && mallinfo2 ().hblks == 1);
-      free (p);
-      p = malloc (s[i]);
-      CHECK (p != NULL);
-      if (mallinfo2 ().hblks != 0)
-	FAIL ("a block of %zu bytes is mapped again", s[i]);
-      free (p);
-    }
+  learn_from (3840 * 2160 * 4);
+}
+
+static void
+learn_at_limit (void)
+{
+  learn_from ((32 << 20) - 64);
 }
 
 static void *
@@ -573,7 +582,8 @@ main (void)
     { "little_room_to_grow", little_room_to_grow, false },
     { "not_written", not_written, false }, { "memory", memory, false },
     { "threads", threads, false }, { "threads, shifted", threads, true },
-    { "learn", learn, false }, { "different", different, false },
+    { "learn", learn, false }, { "learn_at_limit", learn_at_limit, false },
+    { "different", different, false },
     { "grow_at_end", grow_at_end, false }, { "many", many, false },
   };
   int failed = 0;
@@ -587,7 +597,7 @@ main (void)
 	{
 	  shift = parts[i].shift;
 	  /* So that all of them have mappings of their own.  */
-	  if (parts[i].run != learn)
+	  if (parts[i].run != learn && parts[i].run != learn_at_limit)
 	    CHECK (mallopt (M_MMAP_THRESHOLD, 1 << 20) == 1);
 	  parts[i].run ();
 	  exit (0);
