@@ -151,8 +151,7 @@ def names(e):
     return ' '.join(n for i, (n, _) in enumerate(events) if e >> i & 1) or '-'
 
 
-for mode, threads, before in [('tiny', 1, 300), ('tiny', 1, 5000),
-                              ('tiny', 4, 300), ('tiny', 4, 5000),
+for mode, threads, before in [('tiny', 1, 300), ('tiny', 4, 300),
                               ('mix', 1, 300), ('burst', 4, 300)]:
     for name, lib in [('new', work + '/libhymalloc.so')] + others:
         calls = [{}, {}]

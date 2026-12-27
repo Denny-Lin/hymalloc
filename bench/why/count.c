@@ -3,7 +3,8 @@
 
    count LIBRARY PROGRAM ARGUMENT...: run PROGRAM with LIBRARY several times,
    without its output, and print what the processor counted in user space: the
-   least of 3 runs for each event, or -1 if it does not count.  */
+   least of 3 runs for each event, or -1 if it does not count.  With FEW in the
+   environment only instructions and cycles.  */
 
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -34,7 +35,7 @@ main (int argc, char **argv)
 {
   if (argc < 3)
     return 2;
-  for (unsigned i = 0; i < sizeof e / sizeof e[0]; i++)
+  for (unsigned i = 0; i < (getenv ("FEW") != NULL ? 2 : sizeof e / sizeof e[0]); i++)
     {
       long long least = -1;
       for (int run = 0; run < 3; run++)

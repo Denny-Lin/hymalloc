@@ -19,9 +19,13 @@ jobs:
     name: ${{ matrix.os }}, machine ${{ matrix.machine }}
     strategy:
       fail-fast: false
+      max-parallel: 5  # leaves room for other projects of the account
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        machine: [1, 2, 3]
+        machine: [1, 2, 3, 4]
+        exclude:
+          - {os: ubuntu-24.04-arm, machine: 3}
+          - {os: ubuntu-24.04-arm, machine: 4}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -30,6 +34,10 @@ jobs:
         with:
           ref: v0.3.0
           path: old
+      - uses: actions/checkout@v7
+        with:
+          ref: fd7ea63a1505e9fa9943f746935380c0b49477d5
+          path: before
       - uses: actions/checkout@v7
         with:
           repository: daanx/mimalloc-bench
@@ -43,15 +51,13 @@ jobs:
           sudo sysctl -w kernel.perf_event_paranoid=-1
           make libhymalloc.so
           make -C old libhymalloc.so
+          make -C before libhymalloc.so
           sh bench/programs/build.sh mimalloc-bench/bench bin
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
       - name: Count
-        run: |
-          for lib in libhymalloc.so old/libhymalloc.so; do
-            echo "$lib $(./count "$PWD/$lib" bin/cfrac 17545186520507317056371138836327483792789528)"
-          done | tee out/count
+        run: sh bench/why/variants.sh bin mimalloc-bench/bench old/libhymalloc.so before/libhymalloc.so | tee out/count
       - name: What the slowest calls do
-        run: python3 bench/why/why.py . work old=old/libhymalloc.so | tee out/why
+        run: python3 bench/why/why.py . work now=libhymalloc.so before=before/libhymalloc.so old=old/libhymalloc.so | tee out/why
       - uses: actions/upload-artifact@v7
         if: always()
         with:
