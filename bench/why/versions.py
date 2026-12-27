@@ -7,8 +7,8 @@ thing of small.c is different, and with each LIBRARY.  The times of programs go
 to OUT and those of single calls to OUT/calls, for combine.py.  BENCH is
 mimalloc-bench/bench.
 
-SET is "class": no other version, but programs with nearly only small blocks
-(cfrac) and with random sizes; or "burst": get the bin into the cache as soon as
+SET is "class": no other version, but cfrac, which has nearly only small blocks,
+and rptest, which has random sizes from 8 to 16000 bytes; or "burst": get the bin into the cache as soon as
 malloc or free takes the slow way, since it is often needed.  In that set,
 OUT/alone has the times of malloc without those of the first use of the block."""
 import os
@@ -23,8 +23,8 @@ others = sys.argv[6:]
 sets = {
     'class': {
         'versions': {},
-        'programs': 'cfrac,espresso,alloc-test1,larsonN',
-        'loads': [('tiny', 1), ('mix', 1)],
+        'programs': 'cfrac,rptestN',
+        'loads': [('mix', 1)],
     },
     'burst': {
         'versions': {
