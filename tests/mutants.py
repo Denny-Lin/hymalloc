@@ -12,14 +12,19 @@ from pathlib import Path
 FILE = 'src/glibc/malloc/malloc.c'
 MUTANTS = {
     'header in the huge page': (
-        '-((uintptr_t) mm + pagesize) % huge', '-(uintptr_t) mm % huge'),
+        '-((uintptr_t) mm + front + pagesize) % huge',
+        '-((uintptr_t) mm + front) % huge'),
     'start is not cut off': (
         '__munmap (mm, before);', ';'),
     'end is not cut off': (
-        '__munmap (mm + before + size, extra - before);', ';'),
+        '__munmap (mm + before + all, extra - before);', ';'),
     'a page too much is cut off': (
-        '__munmap (mm + before + size, extra - before);',
-        '__munmap (mm + before + size - pagesize, extra - before);'),
+        '__munmap (mm + before + all, extra - before);',
+        '__munmap (mm + before + all - pagesize, extra - before);'),
+    'all blocks start at the same place': (
+        '% (*size / 64 / pagesize) * pagesize', '* 0'),
+    'the pages in front are not counted': (
+        '      *size = all;\n', ''),
     'errno is changed': (
         '__set_errno (err);\n  return mm;', 'return mm;'),
     'half is rounded up too': (
@@ -40,7 +45,7 @@ MUTANTS = {
     'the second try is as large': (
         '      if (mm != MAP_FAILED)\n\tsize = whole;\n', '      size = whole;\n'),
     'realloc always asks for the same': (
-        '\n      || (!is_hp && total_size == mmap_whole (new_size, pagesize)))',
+        '\n      || (!is_hp && total_size - front == mmap_whole (new_size, pagesize)))',
         ')'),
     'realloc maps whole huge pages': (
         '  /* No need to remap if the number of pages does not change, or',

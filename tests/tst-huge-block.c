@@ -1,6 +1,7 @@
 /* Where a block that has a mapping of its own lies.  If it can use whole huge
-   pages, it starts one page before the boundary of one, since the system uses a
-   huge page only if all of it is mapped when it is first written.  And that
+   pages, it starts one page and up to 1/64 of its size before the boundary of
+   one, since the system uses a huge page only if all of it is mapped when it is
+   first written, and not all start at the same place.  And that
    nothing else stays mapped or gets into memory, that it still works if there is
    just room for the block, and that realloc, calloc, memalign and mallinfo2
    still fit to it.
@@ -75,6 +76,13 @@ whole (size_t bytes)
   return page + size + (rest == 0 ? 0 : huge - rest);
 }
 
+/* The pages that a block has in front of the last one before the boundary.  */
+static size_t
+front (void *mem)
+{
+  return -((uintptr_t) mem - 16 + page) % huge;
+}
+
 static void
 check_place (void *mem, size_t bytes)
 {
@@ -82,9 +90,13 @@ check_place (void *mem, size_t bytes)
   size_t usable = malloc_usable_size (mem), size = whole (bytes);
   if (size == 0)
     size = pages (bytes);
-  else if (((uintptr_t) mem - 16 + page) % huge != 0)
-    FAIL ("a block of %zu bytes is %zu bytes after the boundary", bytes,
-	  (uintptr_t) mem % huge);
+  else
+    {
+      if (front (mem) >= size / 64)
+	FAIL ("a block of %zu bytes is %zu bytes after the boundary", bytes,
+	      (uintptr_t) mem % huge);
+      size += front (mem);
+    }
   if (usable != size - 24)
     FAIL ("a block of %zu bytes has %zu, and not %zu", bytes, usable,
 	  size - 24);
@@ -139,7 +151,7 @@ again (void)
 
   void *p = malloc (3 * huge - huge / 4);
   m = mallinfo2 ();
-  CHECK (m.hblks == 1 && m.hblkhd == 3 * huge + page);
+  CHECK (m.hblks == 1 && m.hblkhd == 3 * huge + page + front (p));
   free (p);
   m = mallinfo2 ();
   CHECK (m.hblks == 0 && m.hblkhd == 0);
@@ -160,8 +172,13 @@ resize (void)
   const size_t to[] = { huge + huge / 4, huge + huge / 2 + huge / 4, 3 * huge,
 			3 * huge - huge / 4, 2 * huge + huge / 4, 2 * huge,
 			huge / 2 + huge / 4, 3 * huge, 0 };
-  size_t old = to[0], mapped = pages (old);
-  unsigned char *p = malloc (old);
+  unsigned char *p = malloc (3 * huge - huge / 4);
+  check_place (p, 3 * huge - huge / 4);
+  CHECK (realloc (p, 3 * huge - huge / 8) == p);
+  check_place (p, 3 * huge - huge / 8);
+  free (p);
+  size_t old = to[0], mapped = pages (old), more = 0;
+  p = malloc (old);
   check_place (p, old);
   for (int k = 0; to[k] != 0; k++)
     {
@@ -170,10 +187,12 @@ resize (void)
 	p[i] = content (i);
       unsigned char *q = realloc (p, n);
       CHECK (q != NULL);
-      if (whole (n) == mapped)
+      if (whole (n) != 0 && whole (n) == mapped - more)
 	CHECK (q == p);
       else
 	mapped = pages (n);
+      /* What malloc would have mapped in front, if it had put it there.  */
+      more = front (q);
       p = q;
       for (size_t i = 0; i < old && i < n; i += 1000)
 	CHECK (p[i] == content (i));
@@ -244,6 +263,24 @@ little_room_to_grow (void)
     FAIL ("no %zu bytes more, though there is room", huge / 2);
   CHECK (p[n - 1] == 1);
   free (p);
+}
+
+/* Blocks that a program gets one after the other start at different places, so
+   that the same parts of them do not share the same place in a cache.  */
+static void
+different (void)
+{
+  static void *p[8];
+  for (int i = 0; i < 8; i++)
+    {
+      CHECK ((p[i] = malloc (2 * huge)) != NULL);
+      check_place (p[i], 2 * huge);
+      for (int j = 0; j < i; j++)
+	if (front (p[i]) == front (p[j]))
+	  FAIL ("blocks %d and %d start at the same place", j, i);
+    }
+  for (int i = 0; i < 8; i++)
+    free (p[i]);
 }
 
 /* What the program does not write is not in memory, except the first page.  */
@@ -344,7 +381,7 @@ main (void)
     { "little_room_to_grow", little_room_to_grow, false },
     { "not_written", not_written, false }, { "memory", memory, false },
     { "threads", threads, false }, { "threads, shifted", threads, true },
-    { "learn", learn, false },
+    { "learn", learn, false }, { "different", different, false },
   };
   int failed = 0;
   for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
