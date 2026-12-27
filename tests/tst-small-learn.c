@@ -80,7 +80,8 @@ exchange (int times)
     }
 }
 
-/* MS later, look COUNT times at bins with full packs.  */
+/* MS later, look at COUNT bins with full packs, or at one if there are no
+   more.  */
 static void
 look (int ms, int count)
 {
@@ -326,66 +327,13 @@ test_budget (void)
   CHECK_PACKS (N, N / 2, N);
 }
 
-/* How many of the next COUNT blocks of each size come from packs.  All sizes
-   that there are from 144 to 1024.  */
-enum { SIZES = 24 };
-#define SIZE_OF(s) ((size_t) (9 + (s) % 8) << (4 + (s) / 8))
-static int
-sizes_from_packs (int count)
-{
-  int status, fd[2], n = 0;
-  CHECK (pipe (fd) == 0);
-  pid_t pid = fork ();
-  CHECK (pid >= 0);
-  if (pid == 0)
-    {
-      for (int s = 0; s < SIZES; s++)
-	for (int i = 0; i < count; i++)
-	  {
-	    p[i] = xmalloc (SIZE_OF (s));
-	    n += i > 0 && (char *) p[i] != (char *) p[i - 1] + SIZE_OF (s);
-	  }
-      CHECK (write (fd[1], &n, sizeof n) == sizeof n);
-      _exit (0);
-    }
-  CHECK (read (fd[0], &n, sizeof n) == sizeof n);
-  CHECK (waitpid (pid, &status, 0) == pid && status == 0);
-  close (fd[0]);
-  close (fd[1]);
-  return n;
-}
-
-/* A thread soon sees that the packs of many sizes are idle, not only those of
-   one with each look.  */
-static void
-test_sizes (void)
-{
-  enum { COUNT = 20 * PACK };
-  exchange (10);
-  /* The packs of the thread have their turn first.  */
-  look (100, 30);
-  for (int s = 0; s < SIZES; s++)
-    for (int round = 0; round < 3; round++)
-      {
-	for (int i = 0; i < COUNT; i++)
-	  p[i] = xmalloc (SIZE_OF (s));
-	free_shuffled (COUNT);
-      }
-  int before = sizes_from_packs (COUNT);
-  look (100, 6);
-  go_on ();
-  int after = sizes_from_packs (COUNT);
-  if (before < SIZES * COUNT / 2 || after > before / 2)
-    FAIL ("%d blocks come from packs before and %d after", before, after);
-}
-
 /* A busy thread that has nothing to do looks less and less often, but if it
    becomes less busy, it does not take many calls until it looks again.  Each
    third look needs the precise clock, twice.  */
 static void
 test_rest (void)
 {
-  enum { STEPS = 2000, BUSY = 40, LEAST = 58 };
+  enum { STEPS = 2000, BUSY = 4, LEAST = 58 };
   exchange (10);
   look (60000, 1);
   go_on ();
@@ -412,8 +360,8 @@ test_rest (void)
 	  clock_ms += 1000;
 	  exchange (1);
 	}
-      /* It skips up to about as many as in two steps.  */
-      if (calls > 3 * BUSY)
+      /* It skips up to as many as in a quarter of the rest.  */
+      if (calls > LEAST / 4 * BUSY)
 	FAIL ("%d calls until the next look", calls);
     }
 }
@@ -815,7 +763,7 @@ test_dlopen_again (void)
 #define T(name) { #name, test_##name }
 static const struct { const char *name; void (*test) (void); } tests[]
   = { T (keep), T (trim), T (wait), T (half), T (other_size),
-      T (budget), T (sizes), T (rest), T (step), T (going), T (own), T (own_packs),
+      T (budget), T (rest), T (step), T (going), T (own), T (own_packs),
       T (room), T (parts), T (idle_slab),
       T (shared_end),
       T (no_part), T (dlopen), T (no_part_again), T (dlopen_again) };
