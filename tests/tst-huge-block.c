@@ -214,6 +214,24 @@ resize (void)
       free (p);
     }
   CHECK (mallinfo2 ().hblkhd == 0);
+  for (size_t a = 32; a <= 4 * huge; a *= 2)
+    for (int k = 0; k < 8; k++)
+      {
+	size_t n = 3 * huge - huge / 4;
+	p = memalign (a, n);
+	CHECK (p != NULL && (uintptr_t) p % a == 0
+	       && malloc_usable_size (p) >= n);
+	p[0] = p[n - 1] = k + 1;
+	if (k % 2 != 0)
+	  {
+	    p = realloc (p, n + huge);
+	    CHECK (p != NULL && malloc_usable_size (p) >= n + huge);
+	    CHECK (p[0] == k + 1 && p[n - 1] == k + 1);
+	    p[n + huge - 1] = 1;
+	  }
+	free (p);
+      }
+  CHECK (mallinfo2 ().hblkhd == 0);
   size_t old = to[0], mapped = pages (old), more = 0;
   p = malloc (old);
   check_place (p, old);

@@ -5213,14 +5213,6 @@ mmap_whole (size_t size, size_t pagesize)
    of the caches, which not every system tells.  */
 #define MMAP_STEP (17 * 64)
 
-/* Whether a block from mmap can start at MEM: at an aligned address, as those
-   from memalign, or at a multiple of 64 bytes after the first of a page.  */
-static __always_inline bool
-mmap_start_ok (uintptr_t mem, size_t pagesize)
-{
-  return powerof2 (mem & (pagesize - 1)) || mem % 64 == CHUNK_HDR_SZ;
-}
-
 /* Map *SIZE bytes from mmap_whole and some pages in front, so that after these
    and one more page is the boundary of a huge page.  The system uses a huge page
    only if all of it is mapped.  Set *SIZE to all that is mapped, and *OFFSET to
@@ -5870,7 +5862,7 @@ munmap_chunk (mchunkptr p)
      (in the moment at least) so we combine the two values into one before
      the bit test.  */
   if (__glibc_unlikely ((block | total_size) & (pagesize - 1)) != 0
-      || __glibc_unlikely (!mmap_start_ok (mem, pagesize)))
+      || __glibc_unlikely ((mem & MALLOC_ALIGN_MASK) != 0))
     malloc_printerr ("munmap_chunk(): invalid pointer");
 
   atomic_fetch_add_relaxed (&mp_.n_mmaps, -1);
@@ -5898,7 +5890,7 @@ mremap_chunk (mchunkptr p, size_t new_size)
   uintptr_t mem = (uintptr_t) chunk2mem(p);
   size_t total_size = mmap_size (p);
   if (__glibc_unlikely ((block | total_size) & (pagesize - 1)) != 0
-      || __glibc_unlikely (!mmap_start_ok (mem, pagesize)))
+      || __glibc_unlikely ((mem & MALLOC_ALIGN_MASK) != 0))
     malloc_printerr("mremap_chunk(): invalid pointer");
 
   /* Note the extra CHUNK_HDR_SZ overhead as in mmap_chunk(). */

@@ -25,6 +25,12 @@ MUTANTS = {
         '% (*size / 64 / MMAP_STEP) * MMAP_STEP', '* 0'),
     'blocks only differ in whole pages': (
         '#define MMAP_STEP (17 * 64)', '#define MMAP_STEP 4096'),
+    'free only knows few starts': (
+        '  if (__glibc_unlikely ((block | total_size) & (pagesize - 1)) != 0\n'
+        '      || __glibc_unlikely ((mem & MALLOC_ALIGN_MASK) != 0))\n'
+        '    malloc_printerr ("munmap',
+        '  if (!powerof2 (mem & (pagesize - 1)) && mem % 64 != 16)\n'
+        '    malloc_printerr ("munmap'),
     'the chunk starts at the first page': (
         '      *offset += front - place;\n', ''),
     'a block without huge pages does not grow': (
