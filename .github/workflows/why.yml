@@ -1,0 +1,59 @@
+# Looks for the causes of what timing.yml has found: what the slowest calls do,
+# and what the processor counts in cfrac.  Not for comparing times.
+name: why
+
+on:
+  push:
+    branches: [base-test]
+    paths: [bench/why/**, .github/workflows/why.yml]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # with pipefail
+
+jobs:
+  why:
+    name: ${{ matrix.os }}, machine ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        machine: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: v0.3.0
+          path: old
+      - uses: actions/checkout@v7
+        with:
+          repository: daanx/mimalloc-bench
+          ref: 79054440fe3de71e812dd53fbdae2d294cc96c67
+          path: mimalloc-bench
+      - name: Build
+        run: |
+          mkdir out
+          lscpu | tee out/machine
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          make libhymalloc.so
+          make -C old libhymalloc.so
+          sh bench/programs/build.sh mimalloc-bench/bench bin
+          gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
+      - name: Count
+        run: |
+          for lib in libhymalloc.so old/libhymalloc.so; do
+            echo "$lib $(./count "$PWD/$lib" bin/cfrac 17545186520507317056371138836327483792789528)"
+          done | tee out/count
+      - name: What the slowest calls do
+        run: python3 bench/why/why.py . work old=old/libhymalloc.so | tee out/why
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: why-${{ matrix.os }}-${{ matrix.machine }}
+          path: out
