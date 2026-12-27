@@ -55,8 +55,9 @@ jobs:
           sh bench/programs/build.sh mimalloc-bench/bench bin
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
       - name: Count
-        run: sh bench/why/variants.sh bin mimalloc-bench/bench old/libhymalloc.so before/libhymalloc.so | tee out/count
+        run: sh bench/why/variants.sh bin mimalloc-bench/bench out old=old/libhymalloc.so | tee out/variants
       - name: What the slowest calls do
+        if: false
         run: python3 bench/why/why.py . work now=libhymalloc.so before=before/libhymalloc.so old=old/libhymalloc.so | tee out/why
       - uses: actions/upload-artifact@v7
         if: always()
