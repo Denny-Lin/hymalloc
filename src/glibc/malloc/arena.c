@@ -352,9 +352,10 @@ static char *aligned_heap_area;
 /* The size of a huge page.
    TO LEARN: computed from the size of a page, since a table of pages has 8 bytes
    for each and fills a page itself: 2, 32 and 512 MiB for pages of 4, 16 and 64
-   KiB.  It is 1 MiB on s390x, and 2 MiB on some POWER machines with pages of 64
-   KiB, not tested.  From: the file hpage_pmd_size of the system, but a program
-   can forbid itself to open files.  */
+   KiB.  It is 1 MiB on s390x, and 2 or 16 MiB on POWER machines with pages of 64
+   KiB, which only get some of their huge pages with this; neither is tested.
+   From: the file hpage_pmd_size of the system, but a program can forbid itself
+   to open files.  */
 static size_t
 heap_huge_page (void)
 {

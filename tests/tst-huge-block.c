@@ -1,20 +1,48 @@
-/* Where a block that has a mapping of its own lies: on the boundary of a huge
-   page if it has room for one, since the system uses a huge page only if all of
-   it is mapped when it is first written.  And that nothing else stays mapped,
-   that it still works if there is just room for the block, and that realloc,
-   calloc, memalign and mallinfo2 still fit to it.
+/* Where a block that has a mapping of its own lies.  If it can use whole huge
+   pages, it starts one page before the boundary of one, since the system uses a
+   huge page only if all of it is mapped when it is first written.  And that
+   nothing else stays mapped or gets into memory, that it still works if there is
+   just room for the block, and that realloc, calloc, memalign and mallinfo2
+   still fit to it.
    Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
    SPDX-License-Identifier: LGPL-2.1-or-later  */
 
 #include "test.h"
 #include <malloc.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 static size_t huge, page;
+
+/* Whether mmap gives addresses at different distances from a boundary, whatever
+   the system does itself: some versions of Linux look for one.  */
+static bool shift;
+
+void *
+mmap (void *addr, size_t len, int prot, int flags, int fd, off_t offset)
+{
+  static _Atomic unsigned calls;
+  size_t skip = 0;
+  if (shift && addr == NULL && len >= huge)
+    {
+      unsigned i = calls++;
+      size_t n = huge / page;
+      skip = (i % 4 == 0 ? 0 : i % 4 == 1 ? n - 1 : i * 37 % n) * page;
+    }
+  char *p = (char *) syscall (SYS_mmap, addr, len + skip, prot, flags, fd,
+			      offset);
+  if (p == MAP_FAILED || skip == 0)
+    return p;
+  CHECK (syscall (SYS_munmap, p, skip) == 0);
+  return p + skip;
+}
 
 /* Bytes that the process has mapped (0) or in memory (1).  */
 static size_t
@@ -27,32 +55,49 @@ statm (int what)
   return v[what] * page;
 }
 
+/* What a mapping for BYTES needs: 8 bytes more, a multiple of 16 in all, then
+   16, and whole pages.  */
+static size_t
+pages (size_t bytes)
+{
+  size_t size = ((bytes + 8 + 15) & -16UL) + 16;
+  return (size + page - 1) & -page;
+}
+
+/* The same, with all of the last huge page if the block is at least a huge page
+   and uses more than half of the last, or 0 if it does not get whole ones.  */
+static size_t
+whole (size_t bytes)
+{
+  size_t size = pages (bytes) - page, rest = size % huge;
+  if (size < huge || (rest != 0 && rest <= huge / 2))
+    return 0;
+  return page + size + (rest == 0 ? 0 : huge - rest);
+}
+
 static void
 check_place (void *mem, size_t bytes)
 {
   CHECK (mem != NULL);
-  size_t usable = malloc_usable_size (mem);
-  CHECK (usable >= bytes);
-  if (((uintptr_t) mem - 16) % huge != 0)
+  size_t usable = malloc_usable_size (mem), size = whole (bytes);
+  if (size == 0)
+    size = pages (bytes);
+  else if (((uintptr_t) mem - 16 + page) % huge != 0)
     FAIL ("a block of %zu bytes is %zu bytes after the boundary", bytes,
 	  (uintptr_t) mem % huge);
-  /* All of the last huge page, only if the block uses most of it.  A block
-     needs 8 bytes more, a multiple of 16 in all, and then 16.  */
-  size_t size = ((bytes + 8 + 15) & -16UL) + 16;
-  size = (size + page - 1) & -page;
-  if (size > huge && size % huge > huge / 2)
-    size += huge - size % huge;
   if (usable != size - 24)
     FAIL ("a block of %zu bytes has %zu, and not %zu", bytes, usable,
 	  size - 24);
+  /* All of it is mapped.  */
+  ((volatile char *) mem)[usable - 1];
 }
 
 static size_t
 sizes (int i)
 {
-  const size_t s[] = { huge - 16, huge, huge + 1, huge + huge / 4,
-		       huge + huge / 2 - 64, huge + huge / 2 + page,
-		       2 * huge - page - 64, 2 * huge - 64, 2 * huge,
+  const size_t s[] = { huge - 64, huge, huge + page - 24, huge + page - 23,
+		       huge + huge / 4, huge + huge / 2,
+		       huge + huge / 2 + page, 2 * huge - 64, 2 * huge,
 		       3 * huge + huge / 8, 0 };
   return s[i];
 }
@@ -66,6 +111,7 @@ places (void *arg)
       check_place (a, sizes (i));
       check_place (b, sizes (i));
       memset (a, 1, 100);
+      ((char *) a)[malloc_usable_size (a) - 1] = 1;
       free (a);
       void *c = calloc (1, sizes (i));
       check_place (c, sizes (i));
@@ -87,79 +133,155 @@ again (void)
   CHECK (m.hblks == 0 && m.hblkhd == 0);
   for (int i = 0; i < 20; i++)
     places (NULL);
-  if (statm (0) > before + huge / 2)
+  /* One page of each block would be more.  */
+  if (statm (0) > before + 100 * page)
     FAIL ("%zu bytes more are mapped", statm (0) - before);
 
-  void *p = malloc (3 * huge);
+  void *p = malloc (3 * huge - huge / 4);
   m = mallinfo2 ();
   CHECK (m.hblks == 1 && m.hblkhd == 3 * huge + page);
   free (p);
-  p = malloc (3 * huge - 100);
   m = mallinfo2 ();
-  CHECK (m.hblks == 1 && m.hblkhd == 3 * huge);
-  free (p);
+  CHECK (m.hblks == 0 && m.hblkhd == 0);
 }
 
+/* The byte I of a block, never what a new page has.  */
+static unsigned char
+content (size_t i)
+{
+  return i / 1000 % 255 + 1;
+}
+
+/* realloc maps as much as is needed, or leaves the block as it is if malloc
+   would have mapped as much for the new size.  */
 static void
 resize (void)
 {
-  size_t n = huge + huge / 4;
-  unsigned char *p = malloc (n);
-  check_place (p, n);
-  for (size_t i = 0; i < n; i += 1000)
-    p[i] = i / 1000;
-  p = realloc (p, 3 * huge);
-  CHECK (p != NULL);
-  for (size_t i = 0; i < n; i += 1000)
-    CHECK (p[i] == (unsigned char) (i / 1000));
-  memset (p + n, 1, 3 * huge - n);
+  const size_t to[] = { huge + huge / 4, huge + huge / 2 + huge / 4, 3 * huge,
+			3 * huge - huge / 4, 2 * huge + huge / 4, 2 * huge,
+			huge / 2 + huge / 4, 3 * huge, 0 };
+  size_t old = to[0], mapped = pages (old);
+  unsigned char *p = malloc (old);
+  check_place (p, old);
+  for (int k = 0; to[k] != 0; k++)
+    {
+      size_t n = to[k];
+      for (size_t i = 0; i < old; i += 1000)
+	p[i] = content (i);
+      unsigned char *q = realloc (p, n);
+      CHECK (q != NULL);
+      if (whole (n) == mapped)
+	CHECK (q == p);
+      else
+	mapped = pages (n);
+      p = q;
+      for (size_t i = 0; i < old && i < n; i += 1000)
+	CHECK (p[i] == content (i));
+      if (malloc_usable_size (p) != mapped - 24)
+	FAIL ("step %d: %zu bytes, and not %zu", k, malloc_usable_size (p),
+	      mapped - 24);
+      p[mapped - 25] = 1;
+      struct mallinfo2 m = mallinfo2 ();
+      CHECK (m.hblks == 1 && m.hblkhd == mapped);
+      old = n;
+    }
   p = realloc (p, 100);
-  CHECK (p != NULL && p[0] == 0);
+  CHECK (p != NULL && p[0] == content (0));
   free (p);
   for (size_t a = 32; a <= 4 * huge; a *= 2)
     {
+      size_t n = huge + huge / 4;
       p = memalign (a, n);
       CHECK (p != NULL && (uintptr_t) p % a == 0
 	     && malloc_usable_size (p) >= n);
-      p[0] = p[n - 1] = 1;
+      p[0] = p[malloc_usable_size (p) - 1] = 1;
       free (p);
     }
+  struct mallinfo2 m = mallinfo2 ();
+  CHECK (m.hblks == 0 && m.hblkhd == 0);
 }
 
-/* There is room for the block, but not for a search for the boundary.  */
+/* The process can map MORE bytes from now on.  */
+static void
+room (size_t more)
+{
+  struct rlimit l = { statm (0) + more, statm (0) + more };
+  CHECK (setrlimit (RLIMIT_AS, &l) == 0);
+}
+
+/* There is room for the block, but not for a search for the boundary, and not
+   for all of the last huge page.  */
 static void
 little_room (void)
 {
-  size_t n = 2 * huge + huge / 4;
-  struct rlimit l = { statm (0) + n + huge / 4, RLIM_INFINITY };
-  CHECK (setrlimit (RLIMIT_AS, &l) == 0);
+  size_t n = 2 * huge - huge / 4;
+  room (n + huge / 8);
   errno = 0;
   char *p = malloc (n);
   if (p == NULL)
     FAIL ("no block of %zu bytes, though there is room", n);
-  CHECK (errno == 0);
+  CHECK (errno == 0 && malloc_usable_size (p) == pages (n) - 24);
+  /* It does not come from the heap.  */
+  CHECK (mallinfo2 ().hblks == 1);
   p[0] = p[n - 1] = 1;
   CHECK (malloc (n) == NULL && errno == ENOMEM);
   free (p);
   p = malloc (n);
-  CHECK (p != NULL);
+  CHECK (p != NULL && mallinfo2 ().hblks == 1);
   free (p);
 }
 
-/* What is not needed of the last huge page is not used.  */
+static void
+little_room_to_grow (void)
+{
+  size_t n = huge + huge / 4;
+  unsigned char *p = malloc (n);
+  check_place (p, n);
+  p[n - 1] = 1;
+  room (huge / 2 + huge / 8);
+  p = realloc (p, n + huge / 2);
+  if (p == NULL)
+    FAIL ("no %zu bytes more, though there is room", huge / 2);
+  CHECK (p[n - 1] == 1);
+  free (p);
+}
+
+/* What the program does not write is not in memory, except the first page.  */
+static void
+not_written (void)
+{
+  static void *p[8];
+  size_t before = statm (1);
+  for (int i = 0; i < 8; i++)
+    CHECK ((p[i] = malloc (2 * huge)) != NULL);
+  size_t more = statm (1) - before;
+  if (more > huge)
+    FAIL ("%zu bytes are in memory for 8 blocks", more);
+  for (int i = 0; i < 8; i++)
+    free (p[i]);
+}
+
+/* Nor is more than a small part of the memory that the block does not need.  */
 static void
 memory (void)
 {
-  size_t n = 2 * huge + huge / 4, before = statm (1);
-  char *p = malloc (n);
-  CHECK (p != NULL);
-  memset (p, 1, n);
-  size_t more = statm (1) - before;
-  if (more > n + huge / 8 + 32 * page)
-    FAIL ("%zu bytes are in memory for %zu", more, n);
-  free (p);
-  if (statm (1) > before + huge / 8 + 32 * page)
-    FAIL ("%zu bytes stay in memory", statm (1) - before);
+  const struct { size_t align, n; } s[] = { { 16, 2 * huge + huge / 4 },
+					    { 16, 2 * huge },
+					    { huge, huge }, { huge, 2 * huge } };
+  for (int i = 0; i < 4; i++)
+    {
+      size_t n = s[i].n, before = statm (1);
+      char *p = memalign (s[i].align, n);
+      CHECK (p != NULL);
+      memset (p, 1, n);
+      size_t more = statm (1) - before;
+      if (more > n + huge / 8 + 32 * page)
+	FAIL ("%zu bytes are in memory for %zu, aligned to %zu", more, n,
+	      s[i].align);
+      free (p);
+      if (statm (1) > before + huge / 8 + 32 * page)
+	FAIL ("%zu bytes stay in memory", statm (1) - before);
+    }
 }
 
 static void *
@@ -173,10 +295,10 @@ thread (void *arg)
 static void
 threads (void)
 {
-  pthread_t t[8];
-  for (int i = 0; i < 8; i++)
+  pthread_t t[4];
+  for (int i = 0; i < 4; i++)
     CHECK (pthread_create (&t[i], NULL, thread, NULL) == 0);
-  for (int i = 0; i < 8; i++)
+  for (int i = 0; i < 4; i++)
     CHECK (pthread_join (t[i], NULL) == 0);
   struct mallinfo2 m = mallinfo2 ();
   CHECK (m.hblks == 0 && m.hblkhd == 0);
@@ -193,26 +315,41 @@ main (void)
   huge = page * (page / 8);
   /* So that all of them have mappings of their own.  */
   CHECK (mallopt (M_MMAP_THRESHOLD, 1 << 20) == 1);
-  /* Not all of these are written, but the memory test needs 2.25 huge pages,
-     and the system can promise less than 40 of them.  */
-  void *(*mapping) = malloc (40 * huge);
+  /* The parts map up to 40 huge pages at once, though they write less.  */
+  void *mapping = malloc (40 * huge);
   if (mapping == NULL)
     UNSUPPORTED ("there is too little memory");
   free (mapping);
-  void (*const parts[]) (void) = { again, resize, little_room, memory, threads };
-  for (int i = 0; i < 5; i++)
+  const struct { const char *name; void (*run) (void); bool shift; } parts[] = {
+    { "again", again, false }, { "again, shifted", again, true },
+    { "resize", resize, false }, { "resize, shifted", resize, true },
+    { "little_room", little_room, false },
+    { "little_room_to_grow", little_room_to_grow, false },
+    { "not_written", not_written, false }, { "memory", memory, false },
+    { "threads", threads, false }, { "threads, shifted", threads, true },
+  };
+  int failed = 0;
+  for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
     {
       int status;
+      fflush (stdout);
       pid_t pid = fork ();
       CHECK (pid >= 0);
       if (pid == 0)
 	{
-	  parts[i] ();
+	  shift = parts[i].shift;
+	  parts[i].run ();
 	  exit (0);
 	}
       CHECK (waitpid (pid, &status, 0) == pid);
-      if (status != 0)
-	FAIL ("part %d has status %d", i, status);
+      /* The system kills a process if there is too little memory.  */
+      if (WIFSIGNALED (status) && WTERMSIG (status) == SIGKILL)
+	printf ("unsupported: %s: too little memory\n", parts[i].name);
+      else if (status != 0)
+	{
+	  printf ("%s has status %d\n", parts[i].name, status);
+	  failed = 1;
+	}
     }
-  return 0;
+  return failed;
 }

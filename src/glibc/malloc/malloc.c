@@ -5170,22 +5170,32 @@ do_check_malloc_state (mstate av)
 
 /* ----------- Routines dealing with system allocation -------------- */
 
-/* The size of the mapping for a block that needs SIZE bytes of whole pages: a
-   block that would use most of its last huge page gets all of it, since the
-   system uses a huge page only if all of it is mapped.
+/* The size of a mapping that has one page and then only whole huge pages, for a
+   block that needs SIZE bytes of whole pages, or 0 if that does not fit to it.
+   The page is for the header: malloc writes it, and the system would give a
+   whole huge page for that, also to a block that the program never writes.
+   A block that is at least a huge page and would use more than half of its last
+   one gets all of it.  Others stay as they are: if they started at the boundary
+   of a huge page too, there would be holes between them and their last part
+   would only get small pages.
    TO LEARN: the size of a huge page is computed, see heap_huge_page.  The half
-   is not an estimate: more than half is most of it.  From: how much of its
-   large blocks the program writes, which only the system knows.  */
+   is an estimate, not measured: fewer page faults for the last part, against
+   up to half a huge page more memory if the program writes it, less than a
+   third of the block.  That half is 1, 16 or 256 MiB with pages of 4, 16 or 64
+   KiB.  Blocks below a huge page are left out so that they never use twice of
+   what they need.  From: how much of its large blocks the program writes, which
+   only the system knows.  */
 static size_t
-mmap_round (size_t size)
+mmap_whole (size_t size, size_t pagesize)
 {
-  size_t huge = heap_huge_page ();
-  return size > huge && size % huge > huge / 2 ? ALIGN_UP (size, huge) : size;
+  size_t huge = heap_huge_page (), rest = (size - pagesize) % huge;
+  if (size - pagesize < huge || (rest != 0 && rest <= huge / 2))
+    return 0;
+  return rest == 0 ? size : size + huge - rest;
 }
 
-/* Map SIZE bytes, at least a huge page, from the boundary of a huge page on.
-   Otherwise the system would use small pages for the start and the end of each
-   block, as far as they are parts of huge pages.  */
+/* Map SIZE bytes from mmap_whole, so that the second page is at the boundary of
+   a huge page.  The system uses a huge page only if all of it is mapped.  */
 static char *
 mmap_huge (size_t size, size_t pagesize)
 {
@@ -5195,7 +5205,7 @@ mmap_huge (size_t size, size_t pagesize)
 			    extra_mmap_prot | PROT_READ | PROT_WRITE, 0);
   if (mm != MAP_FAILED)
     {
-      size_t before = -(uintptr_t) mm % huge;
+      size_t before = -((uintptr_t) mm + pagesize) % huge;
       if (before != 0)
 	__munmap (mm, before);
       if (before != extra)
@@ -5219,10 +5229,12 @@ sysmalloc_mmap (INTERNAL_SIZE_T nb, size_t pagesize, int extra_flags)
   size_t size = ALIGN_UP (nb + padding + CHUNK_HDR_SZ, pagesize);
 
   char *mm = MAP_FAILED;
-  if (extra_flags == 0 && size >= heap_huge_page ())
+  size_t whole = extra_flags == 0 ? mmap_whole (size, pagesize) : 0;
+  if (whole != 0)
     {
-      size = mmap_round (size);
-      mm = mmap_huge (size, pagesize);
+      mm = mmap_huge (whole, pagesize);
+      if (mm != MAP_FAILED)
+	size = whole;
     }
   if (mm == MAP_FAILED)
     mm = (char *) MMAP (NULL, size, extra_mmap_prot | PROT_READ | PROT_WRITE,
@@ -5852,11 +5864,11 @@ mremap_chunk (mchunkptr p, size_t new_size)
 
   /* Note the extra CHUNK_HDR_SZ overhead as in mmap_chunk(). */
   new_size = ALIGN_UP (new_size + offset + CHUNK_HDR_SZ, pagesize);
-  if (!is_hp)
-    new_size = mmap_round (new_size);
 
-  /* No need to remap if the number of pages does not change.  */
-  if (total_size == new_size)
+  /* No need to remap if the number of pages does not change, or if malloc
+     would map as many for the new size.  */
+  if (total_size == new_size
+      || (!is_hp && total_size == mmap_whole (new_size, pagesize)))
     return p;
 
   cp = (char *) __mremap ((char *) block, total_size, new_size,
