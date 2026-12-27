@@ -57,27 +57,22 @@ jobs:
           make -C previous libhymalloc.so
           sh bench/programs/build.sh mimalloc-bench/bench bin
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
-      - name: The slowest calls
-        run: python3 bench/why/why.py . work now=libhymalloc.so previous=previous/libhymalloc.so before=before/libhymalloc.so old=old/libhymalloc.so | tee out/why
+      # Uses are remembered for one to two minutes, and nothing goes back before.
+      # Two at a time, so that the memory of the machine is enough.
       - name: Memory that goes back
         run: |
           gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o quiet bench/why/quiet.c
-          echo "library threads rate: MiB at the peak, when quiet, at the end; seconds until a half and three quarters are gone" | tee out/quiet
-          for args in "8 1000 60" "8 100 60" "8 10 60" "16 1000 60"; do
-            for lib in new previous before old; do
-              case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
-              { echo "$lib $args: $(LD_PRELOAD=$PWD/$so ./quiet $args)" >> out/quiet; } &
+          for pair in "8 1000,8 10" "8 100,16 1000"; do
+            for args in "${pair%,*}" "${pair#*,}"; do
+              for lib in new previous before old; do
+                case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
+                { r=$(LD_PRELOAD=$PWD/$so ./quiet $args 240); echo "$args $lib: $r" >> out/quiet; } &
+              done
             done
             wait
           done
-          cat out/quiet
-      - name: Does the new test notice what the review has found
-        run: |
-          make build/tst-small-learn
-          for lib in new previous before; do
-            case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
-            LD_PRELOAD=$PWD/$so build/tst-small-learn rest > out/rest-$lib 2>&1 && echo "$lib: passes" || echo "$lib: fails: $(cat out/rest-$lib)"
-          done | tee out/rest
+          echo "threads rate library: MiB at the peak, when quiet, at the end; seconds until a half and three quarters are gone"
+          sort -n out/quiet
       - uses: actions/upload-artifact@v7
         if: always()
         with:
