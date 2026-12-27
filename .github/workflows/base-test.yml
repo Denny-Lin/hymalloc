@@ -18,7 +18,7 @@ jobs:
     name: tests (${{ matrix.os }}, ${{ matrix.set }})
     strategy:
       fail-fast: false
-      max-parallel: 5  # leaves room for other work of the account
+      max-parallel: 4  # leaves room for other work of the account
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         set: [1 CPU, 2 CPUs, 4 CPUs, strict]

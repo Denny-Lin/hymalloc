@@ -19,16 +19,13 @@ jobs:
     name: ${{ matrix.set }}, ${{ matrix.os }}, machine ${{ matrix.machine }}
     strategy:
       fail-fast: false
-      max-parallel: 7  # leaves room for other projects of the account
+      max-parallel: 6  # leaves room for other projects of the account
       matrix:
+        set: [class, burst]
+        machine: [1, 2, 3]
         include:
-          - {set: class, os: ubuntu-24.04, machine: 1}
-          - {set: class, os: ubuntu-24.04, machine: 2}
-          - {set: class, os: ubuntu-24.04, machine: 3}
-          - {set: class, os: ubuntu-24.04-arm, machine: 1}
-          - {set: burst, os: ubuntu-24.04-arm, machine: 1}
-          - {set: burst, os: ubuntu-24.04-arm, machine: 2}
-          - {set: burst, os: ubuntu-24.04, machine: 1}
+          - {set: class, os: ubuntu-24.04}
+          - {set: burst, os: ubuntu-24.04-arm}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -59,8 +56,8 @@ jobs:
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
       - name: Versions of small.c
         run: |
-          python3 bench/why/versions.py ${{ matrix.set }} before bin mimalloc-bench/bench out \
-              old=old/libhymalloc.so branch=libhymalloc.so ||
+          python3 bench/why/versions.py ${{ matrix.set }} . bin mimalloc-bench/bench out \
+              old=old/libhymalloc.so before=before/libhymalloc.so ||
             { tail -20 out/errors out/calls/errors; exit 1; }
       - uses: actions/upload-artifact@v7
         if: always()

@@ -7,10 +7,10 @@ thing of small.c is different, and with each LIBRARY.  The times of programs go
 to OUT and those of single calls to OUT/calls, for combine.py.  BENCH is
 mimalloc-bench/bench.
 
-SET is "class": ways to find the class of a block, in programs with nearly only
-small blocks (cfrac) and with random sizes; or "burst": get the next block into
-the cache when malloc begins with another pack too.  In that set, OUT/alone has
-the times of malloc without those of the first use of the block."""
+SET is "class": no other version, but programs with nearly only small blocks
+(cfrac) and with random sizes; or "burst": get the bin into the cache as soon as
+malloc or free takes the slow way, since it is often needed.  In that set,
+OUT/alone has the times of malloc without those of the first use of the block."""
 import os
 import re
 import shutil
@@ -20,77 +20,32 @@ import sys
 which, source, bin_dir, bench, out = sys.argv[1:6]
 others = sys.argv[6:]
 
-
-def class_of(size):
-    n = size - 1
-    shift = (n | 128).bit_length() - 4
-    return ((shift - 4) << 3) + (n >> shift)
-
-
-def table(limit):
-    """With a table for blocks of up to LIMIT bytes."""
-    values = [class_of(16 * i + 16) for i in range(limit // 16)]
-    assert all(class_of(b) == values[(b - 1) >> 4] for b in range(1, limit + 1))
-    return [('''static __always_inline unsigned int
-small_class (size_t bytes)
-{
-  size_t n = bytes - 1;
-''', f'''static const uint8_t small_classes[{len(values)}]
-  __attribute__ ((aligned (64))) = {{ {', '.join(map(str, values))} }};
-static __always_inline unsigned int
-small_class (size_t bytes)
-{{
-  size_t n = bytes - 1;
-  if (__glibc_likely (n < {limit}))
-    return small_classes[n >> 4];
-''')]
-
-
 sets = {
     'class': {
-        'versions': {
-            'bsr': [('''  unsigned int shift = 60 - __builtin_clzl (n | 128);
-  return ((shift - 4) << 3) + (n >> shift);
-''', '''  unsigned int shift = (__builtin_clzl (n | 128) ^ 63) - 3;
-  return ((shift - 4) << 3) + (n >> shift);
-''')],
-            'table1k': table(1024),
-            'table4k': table(4096),
-        },
-        'programs': 'cfrac,alloc-test1,larsonN',
+        'versions': {},
+        'programs': 'cfrac,espresso,alloc-test1,larsonN',
         'loads': [('tiny', 1), ('mix', 1)],
     },
     'burst': {
         'versions': {
-            'next': [('''static void * __attribute_noinline__
-small_malloc_slow (unsigned int class)
+            'early': [('''small_malloc_slow (unsigned int class)
 {
-''', '''static __always_inline void *
-small_first (struct small_slot *s)
+''', '''small_malloc_slow (unsigned int class)
 {
-  void **top = s->top - 1;
-  void *mem = *top;
-  s->top = top;
-  __builtin_prefetch (top[-1], 1);
-  return mem;
-}
-
-static void * __attribute_noinline__
-small_malloc_slow (unsigned int class)
+  __builtin_prefetch (&small_mine->bins[class], 1);
+'''), ('''small_free_slow (void *mem, unsigned int class)
 {
-'''), ('''      small_use (s, other, k->pack, k);
-      return *--s->top;
-''', '''      small_use (s, other, k->pack, k);
-      return small_first (s);
-'''), ('''  return n > 0 ? *--s->top : NULL;
-''', '''  return n > 0 ? small_first (s) : NULL;
+''', '''small_free_slow (void *mem, unsigned int class)
+{
+  __builtin_prefetch (&small_mine->bins[class], 1);
 ''')],
         },
         'programs': 'larsonN,alloc-test1',
-        'loads': [('burst', 4), ('burst', 1), ('mix', 4), ('peak', 4)],
+        'loads': [('burst', 4), ('mix', 4), ('tiny', 4), ('peak', 4)],
     },
 }
 chosen = sets[which]
+os.makedirs('versions')
 
 
 def edit(path, changes):
