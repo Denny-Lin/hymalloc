@@ -24,7 +24,7 @@ jobs:
         set: [1 CPU, 2 CPUs, 4 CPUs, strict]
         include:
           - {set: 1 CPU, cpus: '0', huge: always, overcommit: 0}
-          - {set: 2 CPUs, cpus: '0-1', huge: always, overcommit: 0}
+          - {set: 2 CPUs, cpus: '0-1', huge: madvise, overcommit: 0}
           - {set: 4 CPUs, cpus: '0-3', huge: always, overcommit: 0}
           # The system promises no more memory than it has.
           - {set: strict, cpus: '0-3', huge: madvise, overcommit: 2}
@@ -70,7 +70,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build and test with wrong versions of the code
         run: |
-          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
           make libhymalloc.so build/tst-huge-block
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
           LD_PRELOAD=$PWD/libhymalloc.so build/tst-huge-block
-          python3 tests/mutants.py | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tests/mutants.py always | tee -a "$GITHUB_STEP_SUMMARY"
+          echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          LD_PRELOAD=$PWD/libhymalloc.so build/tst-huge-block
+          python3 tests/mutants.py other | tee -a "$GITHUB_STEP_SUMMARY"
+          GLIBC_TUNABLES=glibc.malloc.hugetlb=1 LD_PRELOAD=$PWD/libhymalloc.so build/tst-huge-block

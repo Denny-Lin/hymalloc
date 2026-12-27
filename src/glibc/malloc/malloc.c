@@ -4,7 +4,7 @@
    2026-11-28 Hungyu Lin <dennylin0707@gmail.com>: malloc: Release idle free pages automatically
    2026-12-18 and 2026-12-22 Hungyu Lin <dennylin0707@gmail.com>: malloc: Combine adjacent release steps using measured page costs and time left
    2026-12-24 and 2026-12-25 Hungyu Lin <dennylin0707@gmail.com>: malloc: Keep large free chunks in order of their address and learn how much of them to keep, and take the memory for the blocks of small.c from them
-   2026-12-26 and 2026-12-27 Hungyu Lin <dennylin0707@gmail.com>: malloc: Start large mapped blocks just before the boundary of a huge page, each at another place
+   2026-12-26 and 2026-12-27 Hungyu Lin <dennylin0707@gmail.com>: malloc: Start large mapped blocks at different places, and just before the boundary of a huge page if the system uses them
    See SOURCE in the top directory of these files.  */
 
 /* Malloc implementation for multiple threads without lock contention.
@@ -5171,13 +5171,36 @@ do_check_malloc_state (mstate av)
 
 /* ----------- Routines dealing with system allocation -------------- */
 
-/* The largest size of a huge page for which mmap_whole places blocks.
+/* The largest size of a huge page at which mmap_whole lets blocks start.
    TO LEARN: 2 MiB, that of pages of 4 KiB, since it was only measured with
    these.  With pages of 16 or 64 KiB a huge page has 32 or 512 MiB: a block of
    which only a part is written would take all of that, and clearing it at once
-   keeps the program waiting.  Blocks stay where the system puts them there.
-   From: how long a page fault in such a block takes.  */
+   keeps the program waiting.  From: how long a page fault in such a block
+   takes.  */
 #define MMAP_HUGE_MAX (2 * 1024 * 1024)
+
+/* Whether the system uses huge pages for a new mapping, always or since malloc
+   asks for them.  If not, blocks at the boundaries of huge pages have no fewer
+   page faults, and many of them compete for the same places in the caches of
+   addresses: 128 of them took 37% more time to read together on an arm64
+   processor.  Asks the system once, for the first large block: most programs have
+   none.  If that is not possible, the answer is no.  */
+static bool
+mmap_gets_huge (void)
+{
+  static int mode = thp_mode_unknown;
+  if (mp_.thp_pagesize != 0)
+    return mp_.thp_mode == thp_mode_always || mp_.thp_mode == thp_mode_madvise;
+  int m = atomic_load_relaxed (&mode);
+  if (m == thp_mode_unknown)
+    {
+      int err = errno;
+      m = __get_thp_mode ();
+      __set_errno (err);
+      atomic_store_relaxed (&mode, m);
+    }
+  return m == thp_mode_always;
+}
 
 /* The size of a mapping that has one page and then only whole huge pages, for a
    block that needs SIZE bytes of whole pages, or 0 if that does not fit to it.
@@ -5211,44 +5234,58 @@ mmap_whole (size_t size, size_t pagesize)
   return whole;
 }
 
-/* How far apart, in bytes, the starts of blocks from mmap_huge are, one after
+/* From this size on, in bytes, each mapped block starts at another place.
+   TO LEARN: 2 MiB, the smallest that was measured.  Smaller blocks have fewer
+   places in 1/64 of their size, 4 for 128 KiB, and up to a page more memory is a
+   larger part of them.  From: how many blocks the program reads together, which
+   only the processor knows.  */
+#define MMAP_PLACE_MIN (2 * 1024 * 1024)
+
+/* How far apart, in bytes, the starts of blocks from mmap_place are, one after
    the other.  If all blocks started at the same place of a page, the same part of
    each would have the same place in the first cache, and if it is the same place
    of a huge page, in the others too: a program that read 32 blocks of 4 MiB
    together took 2.7 times as long then on an x86-64 processor.
    TO LEARN: 9 lines of 64 bytes, measured: of 1, 3, 5, 9 and 17 lines, this was
    the best in the worst of 18 ways to read, on 8 machines with 5 kinds of x86-64
-   and arm64 processors.  With it and the huge pages, these took 30% less time on
-   average than if the system places the blocks.  Not all do: 16 or 32 blocks of
-   5.7, 7.6 or 16 MiB took 11 to 32% more on one of these processors, and also
-   more with all other steps; the reason is not known.  An odd number, since
-   multiples of a power of 2 have fewer different places in a cache.  Processors
-   with other lines were not measured.  From: the lines and the ways of the
-   caches, which not every system tells.  */
+   and arm64 processors that always use huge pages.  With it and the huge pages,
+   these took 30% less time on average than if the system places the blocks.  Not
+   all do: 16 or 32 blocks of 5.7, 7.6 or 16 MiB took 11 to 32% more on one of
+   these processors, and also more with all other steps; the reason is not known.
+   An odd number, since multiples of a power of 2 have fewer different places in a
+   cache.  Processors with other lines were not measured.  From: the lines and the
+   ways of the caches, which not every system tells.  */
 #define MMAP_STEP (9 * 64)
 
-/* Map *SIZE bytes from mmap_whole and some pages in front, so that after these
-   and one more page is the boundary of a huge page.  The system uses a huge page
-   only if all of it is mapped.  Set *SIZE to all that is mapped, and *OFFSET to
-   where the chunk starts in it, which is at another place for each block.
+/* Map *SIZE bytes for a block and some pages in front, so that the chunk starts
+   at another place for each block.  If WHOLE, from mmap_whole, is not 0, map this
+   many instead, and so that after the pages in front and one more is the boundary
+   of a huge page.  The system uses a huge page only if all of it is mapped.  Set
+   *SIZE to all that is mapped, and *OFFSET to where the chunk starts in it.
    TO LEARN: the places are in 1/64 of the block, an estimate: so much more memory
-   and so many small pages are used at most, and half of that on average.  Those
-   are 113 places for a block of 4 MiB.  From: how many blocks the program reads
-   together, which only the processor knows.  */
+   and so many small pages are used at most, apart from the rest of a page, and
+   half of that on average.  Those are 114 places for a block of 4 MiB.  From: how
+   many blocks the program reads together, which only the processor knows.
+   A block that free can learn mmap_threshold from stays one, as in mmap_whole. */
 static char *
-mmap_huge (size_t *size, size_t *offset, size_t pagesize)
+mmap_place (size_t *size, size_t *offset, size_t pagesize, size_t whole)
 {
   static unsigned int count;
   int err = errno;
-  size_t huge = heap_huge_page (), extra = huge - pagesize;
+  size_t huge = heap_huge_page (), extra = whole != 0 ? huge - pagesize : 0;
+  size_t block = whole != 0 ? whole : *size, room = block / 64;
+  if (block - CHUNK_HDR_SZ <= DEFAULT_MMAP_THRESHOLD_MAX)
+    room = MIN (room, DEFAULT_MMAP_THRESHOLD_MAX + CHUNK_HDR_SZ - block);
   size_t place = atomic_fetch_add_relaxed (&count, 1)
-		 % (*size / 64 / MMAP_STEP) * MMAP_STEP;
-  size_t front = ALIGN_UP (place, pagesize), all = front + *size;
+		 % (room / MMAP_STEP + 1) * MMAP_STEP;
+  size_t front = ALIGN_UP (place, pagesize), all = front + block;
   char *mm = (char *) MMAP (NULL, all + extra,
 			    extra_mmap_prot | PROT_READ | PROT_WRITE, 0);
   if (mm != MAP_FAILED)
     {
-      size_t before = -((uintptr_t) mm + front + pagesize) % huge;
+      size_t before = 0;
+      if (whole != 0)
+	before = -((uintptr_t) mm + front + pagesize) % huge;
       if (before != 0)
 	__munmap (mm, before);
       if (before != extra)
@@ -5273,20 +5310,21 @@ sysmalloc_mmap (INTERNAL_SIZE_T nb, size_t pagesize, int extra_flags)
   size_t padding = MALLOC_ALIGNMENT - CHUNK_HDR_SZ;
   size_t size = ALIGN_UP (nb + padding + CHUNK_HDR_SZ, pagesize);
 
-  /* Blocks from mmap_huge have holes between them, so that each is a mapping of
-     its own for the system, which has a limit for these: 65530 is usual, and
-     DEFAULT_MMAP_MAX is 65536.  Others lie next to each other and count as one.
-     TO LEARN: half of the blocks, an estimate that leaves the rest to other
-     mappings of the program.  From: the limit, in a file of the system that a
-     program may not be able to read.  */
   char *mm = MAP_FAILED;
-  size_t whole = extra_flags == 0 && mp_.n_mmaps < mp_.n_mmaps_max / 2
-		 ? mmap_whole (size, pagesize) : 0;
-  if (whole != 0)
+  if (extra_flags == 0 && size >= MMAP_PLACE_MIN)
     {
-      mm = mmap_huge (&whole, &padding, pagesize);
-      if (mm != MAP_FAILED)
-	size = whole;
+      /* Blocks at boundaries have holes between them, so that each is a mapping
+	 of its own for the system, which has a limit for these: 65530 is usual,
+	 and DEFAULT_MMAP_MAX is 65536.  Others usually lie next to each other and
+	 count as one.
+	 TO LEARN: half of the blocks, an estimate that leaves the rest to other
+	 mappings of the program.  From: the limit, in a file of the system that a
+	 program may not be able to read.  */
+      size_t whole = mp_.n_mmaps < mp_.n_mmaps_max / 2
+		     ? mmap_whole (size, pagesize) : 0;
+      if (whole != 0 && !mmap_gets_huge ())
+	whole = 0;
+      mm = mmap_place (&size, &padding, pagesize, whole);
     }
   if (mm == MAP_FAILED)
     mm = (char *) MMAP (NULL, size, extra_mmap_prot | PROT_READ | PROT_WRITE,
@@ -5924,7 +5962,7 @@ mremap_chunk (mchunkptr p, size_t new_size)
      would map as many for the new size, apart from those in front.  */
   if (total_size == new_size
       || (!is_hp && whole != 0 && new_size <= total_size
-	  && whole == total_size - front))
+	  && whole == total_size - front && mmap_gets_huge ()))
     return p;
 
   cp = (char *) __mremap ((char *) block, total_size, new_size,
