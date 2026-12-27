@@ -1,7 +1,7 @@
 /* Where a block that has a mapping of its own lies.  If it can use whole huge
    pages, it starts one page and up to 1/64 of its size before the boundary of
    one, since the system uses a huge page only if all of it is mapped when it is
-   first written, and not all start at the same place.  And that
+   first written, and each starts at another place.  And that
    nothing else stays mapped or gets into memory, that it still works if there is
    just room for the block, and that realloc, calloc, memalign and mallinfo2
    still fit to it.
@@ -26,11 +26,26 @@ static size_t huge, page;
    the system does itself: some versions of Linux look for one.  */
 static bool shift;
 
+/* Whether mmap puts a small mapping just before the last page in front of a
+   boundary.  */
+static bool at_end;
+
 void *
 mmap (void *addr, size_t len, int prot, int flags, int fd, off_t offset)
 {
   static _Atomic unsigned calls;
   size_t skip = 0;
+  if (at_end && addr == NULL && len < huge)
+    {
+      char *p = (char *) syscall (SYS_mmap, addr, len + huge, prot, flags, fd,
+				  offset);
+      CHECK (p != MAP_FAILED);
+      skip = -((uintptr_t) p + len + page) % huge;
+      if (skip != 0)
+	CHECK (syscall (SYS_munmap, p, skip) == 0);
+      CHECK (syscall (SYS_munmap, p + skip + len, huge - skip) == 0);
+      return p + skip;
+    }
   if (shift && addr == NULL && len >= huge)
     {
       unsigned i = calls++;
@@ -76,11 +91,18 @@ whole (size_t bytes)
   return page + size + (rest == 0 ? 0 : huge - rest);
 }
 
-/* The pages that a block has in front of the last one before the boundary.  */
+/* How far a block starts before the last page in front of the boundary, and all
+   pages of this part.  */
+static size_t
+place (void *mem)
+{
+  return -((uintptr_t) mem - 16 + page) % huge;
+}
+
 static size_t
 front (void *mem)
 {
-  return -((uintptr_t) mem - 16 + page) % huge;
+  return (place (mem) + page - 1) & -page;
 }
 
 static void
@@ -92,10 +114,10 @@ check_place (void *mem, size_t bytes)
     size = pages (bytes);
   else
     {
-      if (front (mem) >= size / 64)
+      if (place (mem) >= size / 64 || place (mem) % (17 * 64) != 0)
 	FAIL ("a block of %zu bytes is %zu bytes after the boundary", bytes,
 	      (uintptr_t) mem % huge);
-      size += front (mem);
+      size += place (mem);
     }
   if (usable != size - 24)
     FAIL ("a block of %zu bytes has %zu, and not %zu", bytes, usable,
@@ -172,11 +194,26 @@ resize (void)
   const size_t to[] = { huge + huge / 4, huge + huge / 2 + huge / 4, 3 * huge,
 			3 * huge - huge / 4, 2 * huge + huge / 4, 2 * huge,
 			huge / 2 + huge / 4, 3 * huge, 0 };
-  unsigned char *p = malloc (3 * huge - huge / 4);
-  check_place (p, 3 * huge - huge / 4);
-  CHECK (realloc (p, 3 * huge - huge / 8) == p);
-  check_place (p, 3 * huge - huge / 8);
-  free (p);
+  unsigned char *p;
+  /* With different places.  */
+  for (int k = 0; k < 8; k++)
+    {
+      size_t n = 3 * huge - huge / 4;
+      p = malloc (n);
+      check_place (p, n);
+      CHECK (realloc (p, n + huge / 8) == p);
+      check_place (p, n + huge / 8);
+      p[0] = p[n - 1] = k + 1;
+      p = realloc (p, 5 * huge);
+      CHECK (p != NULL && malloc_usable_size (p) >= 5 * huge);
+      CHECK (p[0] == k + 1 && p[n - 1] == k + 1);
+      p[5 * huge - 1] = 1;
+      p = realloc (p, huge / 2);
+      CHECK (p != NULL && p[0] == k + 1);
+      p[malloc_usable_size (p) - 1] = 1;
+      free (p);
+    }
+  CHECK (mallinfo2 ().hblkhd == 0);
   size_t old = to[0], mapped = pages (old), more = 0;
   p = malloc (old);
   check_place (p, old);
@@ -218,6 +255,25 @@ resize (void)
     }
   struct mallinfo2 m = mallinfo2 ();
   CHECK (m.hblks == 0 && m.hblkhd == 0);
+}
+
+/* A block that has no huge page, but as many pages as there are in front of the
+   last one before a boundary, still grows.  */
+static void
+grow_at_end (void)
+{
+  size_t n = huge / 2;
+  at_end = true;
+  unsigned char *p = malloc (n);
+  CHECK (p != NULL && place (p) == pages (n));
+  p[n - 1] = 1;
+  p = realloc (p, n + n / 2);
+  CHECK (p != NULL && p[n - 1] == 1);
+  if (malloc_usable_size (p) < n + n / 2)
+    FAIL ("%zu bytes, and not %zu", malloc_usable_size (p), n + n / 2);
+  p[n + n / 2 - 1] = 1;
+  at_end = false;
+  free (p);
 }
 
 /* The process can map MORE bytes from now on.  */
@@ -265,8 +321,8 @@ little_room_to_grow (void)
   free (p);
 }
 
-/* Blocks that a program gets one after the other start at different places, so
-   that the same parts of them do not share the same place in a cache.  */
+/* Blocks that a program gets one after the other start at different places, also
+   of a page, so that the same parts of them have different places in caches.  */
 static void
 different (void)
 {
@@ -276,7 +332,7 @@ different (void)
       CHECK ((p[i] = malloc (2 * huge)) != NULL);
       check_place (p[i], 2 * huge);
       for (int j = 0; j < i; j++)
-	if (front (p[i]) == front (p[j]))
+	if (((uintptr_t) p[i] - (uintptr_t) p[j]) % page == 0)
 	  FAIL ("blocks %d and %d start at the same place", j, i);
     }
   for (int i = 0; i < 8; i++)
@@ -382,6 +438,7 @@ main (void)
     { "not_written", not_written, false }, { "memory", memory, false },
     { "threads", threads, false }, { "threads, shifted", threads, true },
     { "learn", learn, false }, { "different", different, false },
+    { "grow_at_end", grow_at_end, false },
   };
   int failed = 0;
   for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)

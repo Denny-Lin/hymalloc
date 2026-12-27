@@ -22,7 +22,14 @@ MUTANTS = {
         '__munmap (mm + before + all, extra - before);',
         '__munmap (mm + before + all - pagesize, extra - before);'),
     'all blocks start at the same place': (
-        '% (*size / 64 / pagesize) * pagesize', '* 0'),
+        '% (*size / 64 / MMAP_STEP) * MMAP_STEP', '* 0'),
+    'blocks only differ in whole pages': (
+        '#define MMAP_STEP (17 * 64)', '#define MMAP_STEP 4096'),
+    'the chunk starts at the first page': (
+        '      *offset += front - place;\n', ''),
+    'a block without huge pages does not grow': (
+        '!is_hp && whole != 0 && new_size <= total_size\n\t  && whole ==',
+        '!is_hp && whole =='),
     'the pages in front are not counted': (
         '      *size = all;\n', ''),
     'errno is changed': (
@@ -45,12 +52,12 @@ MUTANTS = {
     'the second try is as large': (
         '      if (mm != MAP_FAILED)\n\tsize = whole;\n', '      size = whole;\n'),
     'realloc always asks for the same': (
-        '\n      || (!is_hp && total_size - front == mmap_whole (new_size, pagesize)))',
-        ')'),
+        '\n      || (!is_hp && whole != 0 && new_size <= total_size\n'
+        '\t  && whole == total_size - front))', ')'),
     'realloc maps whole huge pages': (
         '  /* No need to remap if the number of pages does not change, or',
-        '  if (!is_hp && mmap_whole (new_size, pagesize) != 0)\n'
-        '    new_size = mmap_whole (new_size, pagesize);\n'
+        '  if (!is_hp && whole != 0)\n    new_size = offset + whole;\n'
+        '  new_size = ALIGN_UP (new_size, pagesize);\n'
         '  /* No need to remap if the number of pages does not change, or'),
 }
 

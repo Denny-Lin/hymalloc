@@ -5201,27 +5201,43 @@ mmap_whole (size_t size, size_t pagesize)
   return whole;
 }
 
-/* Map *SIZE bytes from mmap_whole, and set *SIZE to what it is with some more
-   pages in front.  After these and the first page is the boundary of a huge
-   page.  The system uses a huge page only if all of it is mapped.
-   The number of pages in front differs from one block to the next.  If all
-   blocks started at the same place of a huge page, the same part of each would
-   have the same place in the caches, and a program that reads 32 blocks of 4 MiB
-   together took up to 2.7 times as long, measured on x86-64.
-   TO LEARN: 1/64 of the block at most, half of that on average, is an estimate:
-   so much more memory and so many small pages are used.  That is 16 places for a
-   block of 4 MiB with pages of 4 KiB.  A cache needs as many as it has pages in
-   each of its ways, 16 to 64 on processors of 2020 to 2025.  From: the size and
-   the ways of the caches, which not every system tells.  */
+/* How far apart, in bytes, the starts of blocks from mmap_huge are, one after
+   the other.  If all blocks started at the same place of a page, the same part of
+   each would have the same place in the first cache, and if it is the same place
+   of a huge page, in the others too: a program that read 32 blocks of 4 MiB
+   together took 2.7 times as long then on an x86-64 processor.
+   TO LEARN: 17 lines of 64 bytes, an estimate: a quarter of a page of 4 KiB, so
+   that there are many places in little memory, and one line, since numbers of
+   lines and pages that are powers of 2 have only few different places.  With
+   other pages and lines it is still no such number.  From: the lines and the ways
+   of the caches, which not every system tells.  */
+#define MMAP_STEP (17 * 64)
+
+/* Whether a block from mmap can start at MEM: at an aligned address, as those
+   from memalign, or at a multiple of 64 bytes after the first of a page.  */
+static __always_inline bool
+mmap_start_ok (uintptr_t mem, size_t pagesize)
+{
+  return powerof2 (mem & (pagesize - 1)) || mem % 64 == CHUNK_HDR_SZ;
+}
+
+/* Map *SIZE bytes from mmap_whole and some pages in front, so that after these
+   and one more page is the boundary of a huge page.  The system uses a huge page
+   only if all of it is mapped.  Set *SIZE to all that is mapped, and *OFFSET to
+   where the chunk starts in it, which is at another place for each block.
+   TO LEARN: the places are in 1/64 of the block, an estimate: so much more memory
+   and so many small pages are used at most, and half of that on average.  Those
+   are 60 places for a block of 4 MiB.  From: how many blocks the program reads
+   together, which only the processor knows.  */
 static char *
-mmap_huge (size_t *size, size_t pagesize)
+mmap_huge (size_t *size, size_t *offset, size_t pagesize)
 {
   static unsigned int count;
   int err = errno;
   size_t huge = heap_huge_page (), extra = huge - pagesize;
-  size_t front = atomic_fetch_add_relaxed (&count, 1)
-		 % (*size / 64 / pagesize) * pagesize;
-  size_t all = front + *size;
+  size_t place = atomic_fetch_add_relaxed (&count, 1)
+		 % (*size / 64 / MMAP_STEP) * MMAP_STEP;
+  size_t front = ALIGN_UP (place, pagesize), all = front + *size;
   char *mm = (char *) MMAP (NULL, all + extra,
 			    extra_mmap_prot | PROT_READ | PROT_WRITE, 0);
   if (mm != MAP_FAILED)
@@ -5233,6 +5249,7 @@ mmap_huge (size_t *size, size_t pagesize)
 	__munmap (mm + before + all, extra - before);
       mm += before;
       *size = all;
+      *offset += front - place;
     }
   /* There can still be room for the block alone.  */
   __set_errno (err);
@@ -5254,7 +5271,7 @@ sysmalloc_mmap (INTERNAL_SIZE_T nb, size_t pagesize, int extra_flags)
   size_t whole = extra_flags == 0 ? mmap_whole (size, pagesize) : 0;
   if (whole != 0)
     {
-      mm = mmap_huge (&whole, pagesize);
+      mm = mmap_huge (&whole, &padding, pagesize);
       if (mm != MAP_FAILED)
 	size = whole;
     }
@@ -5853,7 +5870,7 @@ munmap_chunk (mchunkptr p)
      (in the moment at least) so we combine the two values into one before
      the bit test.  */
   if (__glibc_unlikely ((block | total_size) & (pagesize - 1)) != 0
-      || __glibc_unlikely (!powerof2 (mem & (pagesize - 1))))
+      || __glibc_unlikely (!mmap_start_ok (mem, pagesize)))
     malloc_printerr ("munmap_chunk(): invalid pointer");
 
   atomic_fetch_add_relaxed (&mp_.n_mmaps, -1);
@@ -5881,17 +5898,20 @@ mremap_chunk (mchunkptr p, size_t new_size)
   uintptr_t mem = (uintptr_t) chunk2mem(p);
   size_t total_size = mmap_size (p);
   if (__glibc_unlikely ((block | total_size) & (pagesize - 1)) != 0
-      || __glibc_unlikely (!powerof2 (mem & (pagesize - 1))))
+      || __glibc_unlikely (!mmap_start_ok (mem, pagesize)))
     malloc_printerr("mremap_chunk(): invalid pointer");
 
   /* Note the extra CHUNK_HDR_SZ overhead as in mmap_chunk(). */
+  size_t whole = mmap_whole (ALIGN_UP (new_size + CHUNK_HDR_SZ, pagesize),
+			     pagesize);
+  size_t front = -(block + pagesize) % heap_huge_page ();
   new_size = ALIGN_UP (new_size + offset + CHUNK_HDR_SZ, pagesize);
 
   /* No need to remap if the number of pages does not change, or if malloc
      would map as many for the new size, apart from those in front.  */
-  size_t front = -(block + pagesize) % heap_huge_page ();
   if (total_size == new_size
-      || (!is_hp && total_size - front == mmap_whole (new_size, pagesize)))
+      || (!is_hp && whole != 0 && new_size <= total_size
+	  && whole == total_size - front))
     return p;
 
   cp = (char *) __mremap ((char *) block, total_size, new_size,
