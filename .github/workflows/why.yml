@@ -49,7 +49,7 @@ jobs:
       # "same" is the same version as "last": what differs between them is noise.
       - name: Large blocks
         run: |
-          python3 bench/why/blocks.py ./blocks 10 81${{ matrix.machine }} \
+          python3 bench/why/blocks.py ./blocks 10 82${{ matrix.machine }} \
             new=libhymalloc.so last=last/libhymalloc.so same=same.so \
             > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
       - uses: actions/upload-artifact@v7

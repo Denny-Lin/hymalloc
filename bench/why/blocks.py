@@ -6,7 +6,8 @@ Run the loads of blocks.c with each library, in random order in odd rounds and
 the reverse of that in the next.  Prints lines that combine.py reads, and on
 stderr the median memory, page faults and huge pages of each.  "fixed" is the
 load "fill" with a fixed limit from which on every block has a mapping of its
-own; most programs do not set it, and blocks above 32 MiB always have one."""
+own, and "part" and "quarter" have it too; most programs do not set it, and blocks
+above 32 MiB always have one."""
 import os
 import random
 import subprocess
@@ -22,14 +23,15 @@ arms = [(name, os.path.abspath(lib)) for name, lib in arms]
 loads = [('fill', 4 * M, 64, 1), ('fill', 8000000, 32, 1),
          ('fill', 33177600, 1, 40), ('fill', 40 * M, 1, 20),
          ('fixed', 4 * M, 8, 10), ('part', 4 * M, 64, 10),
+         ('quarter', 4 * M, 64, 2),
          ('grow', 4 * M, 16, 3)]
 # Each reads about 512 MiB.
 loads += [('sum', size, n, max(1, round(512 * M / size / n)))
           for size, n in [(4 * M, 8), (4 * M, 16), (4 * M, 32), (4 * M, 64),
                           (4 * M, 128), (8000000, 8), (8000000, 16),
                           (8000000, 32), (8000000, 64), (2 * M, 32),
-                          (6000000, 32), (10 * M, 32), (12 * M, 32),
-                          (16 * M, 32), (40 * M, 8)]]
+                          (5 * M, 32), (6000000, 32), (10 * M, 32),
+                          (12 * M, 32), (16 * M, 32), (40 * M, 8)]]
 loads += [('random', 4 * M, 8, 30), ('random', 4 * M, 64, 30),
           ('random', 8000000, 32, 30)]
 rng = random.Random(seed)
@@ -42,8 +44,8 @@ for r in range(1, rounds + 1):
         kind, size, count, times = load
         env = {'HYMALLOC_VERBOSE': '1',
                'GLIBC_TUNABLES': 'glibc.malloc.trim_overhead=10'
-               + (':glibc.malloc.mmap_threshold=131072' if kind == 'fixed'
-                  else '')}
+               + (':glibc.malloc.mmap_threshold=131072'
+                  if kind in ('fixed', 'part', 'quarter') else '')}
         for name, lib in order[load]:
             p = subprocess.run(
                 [binary, 'fill' if kind == 'fixed' else kind, str(size),
@@ -58,4 +60,5 @@ print('finished 0', flush=True)
 for (test, name), v in more.items():
     rss, faults, huge = (median(x) for x in zip(*v))
     print(f'memory,{test},{name},{rss / 1024:.1f} MiB,{faults:.0f} faults,'
-          f'{huge / 1024:.0f} MiB huge', file=sys.stderr)
+          + (f'{huge / 1024:.0f} MiB huge' if huge >= 0 else 'huge not known'),
+          file=sys.stderr)

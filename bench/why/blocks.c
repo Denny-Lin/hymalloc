@@ -5,6 +5,7 @@
    blocks LOAD BYTES COUNT TIMES
    fill    TIMES times: get COUNT blocks, write all of each, free them
    part    the same, but write only the first 100000 bytes of each
+   quarter the same, but write only the first quarter of each
    grow    TIMES times: COUNT times make a block of BYTES a quarter larger and
 	   write that, free it
    sum     get and write COUNT blocks; TIMES times: add up the first word of
@@ -12,7 +13,8 @@
    random  the same with words at random places, TIMES million in all
 
    Prints the seconds of what is done TIMES times, the KiB in memory at most,
-   the page faults, and the KiB in huge pages while there are COUNT blocks.
+   the page faults, and the KiB in huge pages while there are COUNT blocks, or a
+   negative number if that was not looked at.
    Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
    SPDX-License-Identifier: LGPL-2.1-or-later  */
 
@@ -69,7 +71,7 @@ main (int argc, char **argv)
   if (count < 1 || count > 1024)
     return 2;
   uint64_t sum = 0;
-  long huge = 0;
+  long huge = -1;
   double start = now ();
   if (strcmp (argv[1], "grow") == 0)
     for (int t = 0; t < times; t++)
@@ -88,10 +90,12 @@ main (int argc, char **argv)
 	  abort ();
 	free (p);
       }
-  else if (strcmp (argv[1], "fill") == 0 || strcmp (argv[1], "part") == 0)
+  else if (strcmp (argv[1], "fill") == 0 || strcmp (argv[1], "part") == 0
+	   || strcmp (argv[1], "quarter") == 0)
     for (int t = 0; t < times; t++)
       {
-	get (bytes, argv[1][0] == 'p' ? 100000 : bytes, count);
+	get (bytes, argv[1][0] == 'p' ? 100000
+	     : argv[1][0] == 'q' ? bytes / 4 : bytes, count);
 	if (t == 0)
 	  {
 	    double before = now ();
