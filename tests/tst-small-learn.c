@@ -80,8 +80,7 @@ exchange (int times)
     }
 }
 
-/* MS later, look at COUNT bins with full packs, or at one if there are no
-   more.  */
+/* MS later, look COUNT times at bins with full packs.  */
 static void
 look (int ms, int count)
 {
@@ -325,6 +324,34 @@ test_budget (void)
   go_on ();
   cost = 0;
   CHECK_PACKS (N, N / 2, N);
+}
+
+/* A thread soon sees that the packs of many sizes are idle, not only those of
+   one with each look.  */
+static void
+test_sizes (void)
+{
+  enum { SIZES = 24, COUNT = 2000 };
+  exchange (10);
+  /* The packs of the thread have their turn first.  */
+  look (100, 30);
+  for (int s = 0; s < SIZES; s++)
+    for (int round = 0; round < 3; round++)
+      {
+	/* All sizes that there are from 144 to 1024.  */
+	for (int i = 0; i < COUNT; i++)
+	  p[i] = xmalloc ((9 + s % 8) << (4 + s / 8));
+	free_shuffled (COUNT);
+      }
+  look (100, 4);
+  size_t before = mallinfo2 ().ordblks;
+  CHECK (before > SIZES * COUNT * 3 / 4);
+  look (10000, 1);
+  go_on ();
+  go_on ();
+  size_t after = mallinfo2 ().ordblks;
+  if (after > before / 2)
+    FAIL ("%zu free blocks before and %zu after", before, after);
 }
 
 /* A busy thread that has nothing to do looks less and less often, but if it
@@ -763,7 +790,7 @@ test_dlopen_again (void)
 #define T(name) { #name, test_##name }
 static const struct { const char *name; void (*test) (void); } tests[]
   = { T (keep), T (trim), T (wait), T (half), T (other_size),
-      T (budget), T (rest), T (step), T (going), T (own), T (own_packs),
+      T (budget), T (sizes), T (rest), T (step), T (going), T (own), T (own_packs),
       T (room), T (parts), T (idle_slab),
       T (shared_end),
       T (no_part), T (dlopen), T (no_part_again), T (dlopen_again) };
