@@ -105,6 +105,18 @@ _Static_assert (sizeof (void *) == 8 && MALLOC_ALIGNMENT == 16
    before the bin was unlocked.  */
 #define SMALL_SPINS 100
 
+/* TO LEARN: the longest time in ms between two looks for idle memory if the
+   last ones found nothing to do.  Up to this, it is learned: twice as many calls
+   of the slow way of free each time.  An estimate: 1/256 of the time for which
+   uses are remembered, 234 ms, so that idle memory goes hardly later than with a
+   look at each step of the clock, unless a thread suddenly frees much less
+   often than before.  A look that finds nothing takes 0.3 to 0.9 us, measured on
+   arm64 and x86-64.  With one for each step of 4 ms, these were about half of the
+   slowest 1 in 10000 frees.  The same on all machines, since it depends on
+   LINE_INTERVAL.  From: how much idle memory a look finds, and for how
+   long it was idle.  */
+#define SMALL_REST (LINE_INTERVAL / 256)
+
 /* The table covers 48 bits of address, 2 GiB in each leaf.
    TO LEARN: not possible, since each free shifts by them.  Linux gives a
    program no addresses beyond 48 bits unless it asks for them, on x86-64 and
@@ -1355,14 +1367,18 @@ small_release_arena (mstate av)
 /* Nobody frees in an arena any more if its threads have ended, or if they wait
    and other threads have freed their blocks.  Look at one arena at the time
    NOW, in turn, but not if somebody else has done that since the last time.
-   All of them together have the budget of one.  */
-static void
+   All of them together have the budget of one.  Return as small_release_arena
+   does.  */
+static uint64_t
 small_release_ended (uint64_t now)
 {
   static mstate last = &main_arena;
   static uint64_t next;
-  if (SINGLE_THREAD_P || now < atomic_load_relaxed (&next))
-    return;
+  if (SINGLE_THREAD_P)
+    return 0;
+  uint64_t time = atomic_load_relaxed (&next);
+  if (now < time)
+    return time;
   /* After this, all of a new arena is seen.  */
   mstate av = __atomic_load_n (&atomic_load_relaxed (&last)->next,
 			       __ATOMIC_ACQUIRE);
@@ -1372,11 +1388,13 @@ small_release_ended (uint64_t now)
       && clock != atomic_load_relaxed (&av->line_seen))
     {
       atomic_store_relaxed (&av->line_seen, clock);
-      return;
+      return 0;
     }
-  atomic_store_relaxed (&next, small_release_arena (av));
+  time = small_release_arena (av);
+  atomic_store_relaxed (&next, time);
   atomic_store_relaxed (&av->line_seen,
 			atomic_load_relaxed (&av->line_clock));
+  return time;
 }
 
 /* The locked BIN, which has no pack that is partly full, begins to take blocks
@@ -1655,8 +1673,9 @@ small_relax_paid (uint64_t now)
 /* free calls this now and then, with a block MEM of a slab that the thread has,
    or NULL.  In malloc.c, the frees of chunks have idle memory released.  As
    long as no slab becomes free, this does it instead.  There are three things
-   to do, of which it does one for each step of the clock, in turn, so that no
-   call takes long.  */
+   to do, of which it does one at a time, in turn, so that no call takes long:
+   one for each step of the clock while there is something to do, and less and
+   less often while there is not.  */
 static void
 small_release_idle (void *mem)
 {
@@ -1672,8 +1691,10 @@ small_release_idle (void *mem)
 	small_relax_paid (now);
       return;
     }
+  /* When an arena has spent time, or 0: if it did so now, there can be more.  */
+  uint64_t next = 0;
+  bool late = now - small_clock > SMALL_REST;
   small_clock = now;
-  small_skips = small_skips_next = 0;
   small_turn = small_turn < 2 ? small_turn + 1 : 0;
   if (small_turn == 0)
     small_relax_paid (now);
@@ -1689,10 +1710,13 @@ small_release_idle (void *mem)
 	  av = arena_for_chunk ((mchunkptr) chunk);
 	}
       if (av != NULL)
-	small_release_arena (av);
+	next = small_release_arena (av);
     }
   else
-    small_release_ended (now);
+    next = small_release_ended (now);
+  small_skips_next = (late || small_more || next >= now
+		      ? 0 : MIN (2 * small_skips_next + 1, TRIM_SKIP_MAX));
+  small_skips = small_skips_next;
 }
 
 /* malloc and free.  */
