@@ -1422,10 +1422,11 @@ small_release_arena (mstate av)
    that, and stay there while it has more to release.  All of them together have
    the budget of one.  Return as small_release_arena does, but only to the thread
    that has released last, so that the others can rest until it can go on.
-   TO LEARN: just is less than 4 * SMALL_REST ago, an estimate: a busy thread
-   looks at its own arena once in 3 looks, so that others need not take its lock.
-   The same on all machines, since it depends on SMALL_REST.  From: whether the
-   lock of the arena was taken.  */
+   The others resting has no test.
+   TO LEARN: just is since the last visit and less than 4 * SMALL_REST ago.  An
+   estimate: a busy thread looks at its own arena once in 3 looks, so that
+   others need not take its lock.  The same on all machines, since it depends
+   on SMALL_REST.  From: whether the lock of the arena was taken.  */
 static uint64_t
 small_release_ended (uint64_t now)
 {
@@ -1793,7 +1794,8 @@ small_release_idle (void *mem)
      the thread did not call this for a while.
      TO LEARN: that is twice SMALL_REST, an estimate.  It has to be more than
      the longest rest, of which a look can be up to 1/4 late, and one step of the
-     clock.  From: the usual time between two calls of the thread.  */
+     clock, which is up to 10 ms, as the system chooses it.  From: the usual time
+     between two calls of the thread.  */
   if (small_more || next >= now || since >= 2 * SMALL_REST)
     small_quiet = small_rest = 0;
   else if (small_quiet < 2)

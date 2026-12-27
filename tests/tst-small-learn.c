@@ -84,8 +84,8 @@ exchange (int times)
     }
 }
 
-/* MS later, look at COUNT bins with full packs, or at one if there are no
-   more.  */
+/* MS and REST later, look at COUNT bins with full packs, or at one if there are
+   no more.  This takes about REST for each.  */
 static void
 look (int ms, int count)
 {
@@ -731,6 +731,7 @@ one_arena (bool used)
 			   i == WAITING / 2 ? t : NULL) == 0);
   pthread_barrier_wait (&barrier);
   size_t before = large_resident ();
+  CHECK (before > (size_t) BLOCKS * LARGE / 2);
   while (left > (used ? PAUSES + STEPS / EACH : 0))
     free (large[--left]);
   /* To release 2 MiB takes 1 ms, so that it can do so each 100 ms, after more
