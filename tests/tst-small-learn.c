@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -83,8 +84,7 @@ exchange (int times)
     }
 }
 
-/* MS later, look at COUNT bins with full packs, or at one if there are no
-   more.  */
+/* MS later, look COUNT times at bins with full packs.  */
 static void
 look (int ms, int count)
 {
@@ -330,6 +330,67 @@ test_budget (void)
   CHECK_PACKS (N, N / 2, N);
 }
 
+/* How many of the next COUNT blocks of each size come from packs.  All sizes
+   that there are from 144 to 1024.  */
+enum { SIZES = 24 };
+#define SIZE_OF(s) ((size_t) (9 + (s) % 8) << (4 + (s) / 8))
+static int
+sizes_from_packs (int count)
+{
+  int status, fd[2], n = 0;
+  CHECK (pipe (fd) == 0);
+  pid_t pid = fork ();
+  CHECK (pid >= 0);
+  if (pid == 0)
+    {
+      for (int s = 0; s < SIZES; s++)
+	for (int i = 0; i < count; i++)
+	  {
+	    p[i] = xmalloc (SIZE_OF (s));
+	    n += i > 0 && (char *) p[i] != (char *) p[i - 1] + SIZE_OF (s);
+	  }
+      CHECK (write (fd[1], &n, sizeof n) == sizeof n);
+      _exit (0);
+    }
+  CHECK (read (fd[0], &n, sizeof n) == sizeof n);
+  CHECK (waitpid (pid, &status, 0) == pid && status == 0);
+  close (fd[0]);
+  close (fd[1]);
+  return n;
+}
+
+/* Also a thread that rests soon sees that the packs of many sizes are idle, not
+   only those of one with each look.  */
+static void
+test_sizes (void)
+{
+  enum { COUNT = 20 * PACK, STEPS = 2000 };
+  exchange (10);
+  /* The packs of the thread have their turn first.  */
+  look (100, 30);
+  for (int i = 0; i < STEPS; i++)
+    {
+      clock_ms++;
+      exchange (4);
+    }
+  for (int s = 0; s < SIZES; s++)
+    for (int round = 0; round < 3; round++)
+      {
+	for (int i = 0; i < COUNT; i++)
+	  p[i] = xmalloc (SIZE_OF (s));
+	free_shuffled (COUNT);
+      }
+  int before = sizes_from_packs (COUNT);
+  for (int i = 0; i < STEPS; i++)
+    {
+      clock_ms++;
+      exchange (4);
+    }
+  int after = sizes_from_packs (COUNT);
+  if (before < SIZES * COUNT / 2 || after > before / 2)
+    FAIL ("%d blocks come from packs before and %d after", before, after);
+}
+
 /* A busy thread that has nothing to do looks less and less often, but if it
    becomes less busy, it does not take many calls until it looks again.  Each
    third look needs the precise clock, twice.  */
@@ -342,6 +403,12 @@ test_rest (void)
   go_on ();
   for (int round = 0; round < 8; round++)
     {
+      /* It was busier before.  */
+      for (int i = 0; i < 300; i++)
+	{
+	  clock_ms++;
+	  exchange (10 * BUSY);
+	}
       for (int i = 0; i < STEPS; i++)
 	{
 	  if (i == STEPS / 2)
@@ -669,18 +736,27 @@ test_idle_slab (void)
 }
 
 /* The memory of one arena goes back in small steps, one soon after the other,
-   also if there are many others that have none, and nobody uses them.  */
+   also if there are many others that have none, and nobody uses them, or if
+   somebody still frees a block each second.  */
 enum { WAITING = 8, BLOCKS = 400, LARGE = 100 << 10 };
 static char *large[BLOCKS];
 
 static size_t
-resident (void)
+large_resident (void)
 {
-  size_t pages = 0;
-  FILE *f = fopen ("/proc/self/statm", "r");
-  CHECK (f != NULL && fscanf (f, "%*u %zu", &pages) == 1);
-  fclose (f);
-  return pages * getpagesize ();
+  uintptr_t ps = getpagesize (), lo = UINTPTR_MAX, hi = 0;
+  size_t n = 0;
+  for (int i = 0; i < BLOCKS; i++)
+    {
+      lo = (uintptr_t) large[i] < lo ? (uintptr_t) large[i] : lo;
+      hi = (uintptr_t) large[i] > hi ? (uintptr_t) large[i] : hi;
+    }
+  for (uintptr_t a = lo & -ps; a < hi; a += ps)
+    {
+      unsigned char in;
+      n += mincore ((void *) a, 1, &in) == 0 && (in & 1) != 0;
+    }
+  return n * ps;
 }
 
 static void *
@@ -697,11 +773,15 @@ wait_with_arena (void *arg)
 }
 
 static void
-test_one_arena (void)
+one_arena (bool used)
 {
+  /* The last one stays, so that the others are not at the end of the heap.  */
+  enum { LEFT = BLOCKS - 1, EACH = 1000, STEPS = 10 * EACH, PAUSES = 8 };
+  int left = LEFT;
   const char *budget = getenv ("GLIBC_TUNABLES");
   if (budget != NULL && strstr (budget, "trim_overhead=0") != NULL)
     UNSUPPORTED ("without a budget, nothing goes back");
+  prctl (PR_SET_THP_DISABLE, 1, 0, 0, 0);
   pthread_t t[WAITING];
   CHECK (mallopt (M_ARENA_MAX, 2 * WAITING) == 1);
   exchange (10);
@@ -710,33 +790,49 @@ test_one_arena (void)
     CHECK (pthread_create (&t[i], NULL, wait_with_arena,
 			   i == WAITING / 2 ? t : NULL) == 0);
   pthread_barrier_wait (&barrier);
-  size_t before = resident ();
-  /* Not the last one, so that they are not at the end of the heap.  */
-  for (int i = 0; i < BLOCKS - 1; i++)
-    free (large[i]);
-  /* To release 2 MiB takes 1 ms, so that it can do so each 100 ms.  */
+  size_t before = large_resident ();
+  while (left > (used ? PAUSES + STEPS / EACH : 0))
+    free (large[--left]);
+  /* To release 2 MiB takes 1 ms, so that it can do so each 100 ms, after more
+     than the minute for which uses are remembered.  */
   cost = 1;
-  for (int i = 0; i < 8; i++)
+  for (int i = 0; i < PAUSES; i++)
     {
       clock_ms += 10000;
+      if (left > 0)
+	free (large[--left]);
       for (int j = 0; j < 30; j++)
 	{
 	  clock_ms++;
 	  exchange (4);
 	}
     }
-  for (int i = 0; i < 6000; i++)
+  for (int i = 0; i < STEPS; i++)
     {
       clock_ms++;
+      if (i % EACH == 0 && left > 0)
+	free (large[--left]);
       exchange (4);
     }
   cost = 0;
-  size_t after = resident ();
-  if (after + (size_t) BLOCKS * LARGE * 3 / 4 > before)
+  size_t after = large_resident ();
+  if (after > before / 4)
     FAIL ("%zu bytes are resident before and %zu after", before, after);
   pthread_barrier_wait (&barrier);
   for (int i = 0; i < WAITING; i++)
     CHECK (pthread_join (t[i], NULL) == 0);
+}
+
+static void
+test_one_arena (void)
+{
+  one_arena (false);
+}
+
+static void
+test_used_arena (void)
+{
+  one_arena (true);
 }
 
 /* Threads that share large blocks take their slabs from the arena of one of
@@ -844,9 +940,9 @@ test_dlopen_again (void)
 #define T(name) { #name, test_##name }
 static const struct { const char *name; void (*test) (void); } tests[]
   = { T (keep), T (trim), T (wait), T (half), T (other_size),
-      T (budget), T (rest), T (step), T (going), T (own), T (own_packs),
+      T (budget), T (sizes), T (rest), T (step), T (going), T (own), T (own_packs),
       T (room), T (parts), T (idle_slab),
-      T (one_arena), T (shared_end),
+      T (one_arena), T (used_arena), T (shared_end),
       T (no_part), T (dlopen), T (no_part_again), T (dlopen_again) };
 enum { TESTS = sizeof tests / sizeof tests[0], AGAIN = 2 };
 

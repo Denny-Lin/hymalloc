@@ -108,15 +108,15 @@ _Static_assert (sizeof (void *) == 8 && MALLOC_ALIGNMENT == 16
 /* TO LEARN: the longest time in ms between two looks for idle memory if the
    last ones found nothing to do.  Up to this, it is learned: twice as long each
    time.  An estimate: 1/1024 of the time for which uses are remembered, 58 ms.
-   Each look is at one bin or one arena, so that a program with 100 of them of
-   which one thread still frees may begin to give their memory back about 20 s
-   later than with a look at each step of the clock; one that had 8 threads gave
-   it back as soon.  A look that finds nothing takes 0.15 to 1.6 us, measured on
-   x86-64 and arm64 processors with a clock with steps of 1 ms.  With one look
-   for each step, these were about half of the slowest 1 in 10000 frees of a busy
-   thread there; it is less if the steps are longer, as the system chooses them,
-   up to 10 ms.  From: how much idle memory a look finds, and for how long it was
-   idle.  */
+   Each third look is at one arena, so that a program with 100 of them of which
+   one thread still frees may begin to give the memory of the last one back
+   about 20 s later than with a look at each step of the clock; one that had 8
+   threads gave it back as soon.  A look that finds nothing takes 0.15 to 1.6
+   us at one bin or arena, measured on x86-64 and arm64 processors with a clock
+   with steps of 1 ms.  With one look for each step, these were about half of
+   the slowest 1 in 10000 frees of a busy thread there; it is less if the steps
+   are longer, as the system chooses them, up to 10 ms.  From: how much idle
+   memory a look finds, and for how long it was idle.  */
 #define SMALL_REST (LINE_INTERVAL / 1024)
 
 /* TO LEARN: how often a thread reads the clock in such a rest, from which it
@@ -125,10 +125,21 @@ _Static_assert (sizeof (void *) == 8 && MALLOC_ALIGNMENT == 16
    after as many calls as it had in up to 1/4 of it.  With several reads for each
    step of 1 ms, 4 in 10 of the slowest 1 in 10000 frees of a busy thread were
    those that read the clock, on x86-64 and arm64 machines; with 8 for each rest,
-   the fastest of these 1 in 10000 took up to 20% less time.  From: how long a
+   the fastest of these 1 in 10000 took up to 20% less time.  If the steps are
+   longer, up to 10 ms, it reads the clock about once for each.  From: how long a
    read takes, and how often a thread becomes less busy.  */
 #define SMALL_READS 8
 _Static_assert (SMALL_REST <= UINT16_MAX, "small_rest");
+
+/* TO LEARN: how many bins with full packs small_relax looks at in one call, if
+   none has to go.  There are up to SMALL_CLASSES for each part, and one part for
+   each CPU.  With one, by calculation, a thread that is alone needs two minutes
+   to see those of 640 bins, and none of them goes before that; with 16, 8 s.  An
+   estimate: more take longer, if another CPU has used them last.  With 16, the
+   slowest 1 in 10000 frees of a busy thread took as long as with one, on x86-64
+   and arm64 machines with 4 CPUs; not measured with more.  From: how long a call
+   takes, which small_relax_paid measures.  */
+#define SMALL_LOOK 16
 
 /* The table covers 48 bits of address, 2 GiB in each leaf.
    TO LEARN: not possible, since each free shifts by them.  Linux gives a
@@ -1415,10 +1426,12 @@ small_release_arena (mstate av)
 }
 
 /* Nobody frees in an arena any more if its threads have ended, or if they wait
-   and other threads have freed their blocks.  Look at one arena at the time
-   NOW, in turn, but not if somebody else has done that since the last time, and
-   stay there while it has more to release.  All of them together have the budget
-   of one.  Return as small_release_arena does.  */
+   and other threads have freed their blocks, or if they rarely free.  Look at
+   one arena at the time NOW, in turn, but not if somebody else has just done
+   that, and stay there while it has more to release.  All of them together have
+   the budget of one.  Return as small_release_arena does.
+   TO LEARN: just is less than SMALL_REST ago, an estimate: a thread that frees
+   more often looks itself.  From: whether the lock of the arena was taken.  */
 static uint64_t
 small_release_ended (uint64_t now)
 {
@@ -1435,7 +1448,8 @@ small_release_ended (uint64_t now)
   atomic_store_relaxed (&last, av);
   uint64_t clock = atomic_load_relaxed (&av->line_clock);
   if (atomic_load_relaxed (&av->attached_threads) != 0
-      && clock != atomic_load_relaxed (&av->line_seen))
+      && clock != atomic_load_relaxed (&av->line_seen)
+      && (clock >= now || now - clock < SMALL_REST))
     {
       atomic_store_relaxed (&av->line_seen, clock);
       return 0;
@@ -1654,8 +1668,8 @@ small_pay (unsigned int class, bool made)
 }
 
 /* Look for packs that were not used for some time at the time NOW: those of
-   the thread, and those of the next bin, of all parts in turn.  Return true if
-   there can be more.
+   the thread, and those of the next bins, of all parts in turn, until some have
+   to go.  Return true if there can be more.
    TO LEARN: a thread looks at its own packs once in LINE_INTERVAL, which is an
    estimate, see malloc.c.  From: how soon a size is used again, as a bin learns
    it for its packs.  */
@@ -1681,19 +1695,18 @@ small_relax (uint64_t now)
   unsigned int c = at % SMALL_CLASSES, i = at / SMALL_CLASSES;
   struct small_part *part = small_part (i);
   bool more = false;
-  for (unsigned int n = 0; n < SMALL_CLASSES; n++)
+  for (unsigned int n = 0, looks = 0; n < SMALL_CLASSES && looks < SMALL_LOOK;
+       n++)
     {
       if (small_drainable (&part->bins[c]))
 	{
+	  looks++;
 	  more = small_drain (&part->bins[c], &small_kinds[c], now) > 0;
-	  c += !more;
-	  break;
 	}
-      if (small_drain_idle (&part->bins[c], now))
-	{
-	  more = true;
-	  break;
-	}
+      else
+	more = small_drain_idle (&part->bins[c], now);
+      if (more)
+	break;
       if (++c == SMALL_CLASSES)
 	{
 	  c = 0;
