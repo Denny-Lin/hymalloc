@@ -1,0 +1,105 @@
+# Runs the tests of this branch on x86-64 and ARM64, and measures how much
+# two runs of the same library differ there.
+name: base-test
+
+on:
+  push:
+    branches: [base-test]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # with pipefail
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }}, CPUs ${{ matrix.cpus }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        cpus: ['0', '0-1', '0-3']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - name: Show the machine
+        run: |
+          lscpu; free -m; uname -r; gcc --version | head -1; getconf PAGESIZE
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+      - name: Allow huge pages, and write no core files
+        run: |
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          sudo sysctl -w kernel.core_pattern=core
+      - name: Build and test
+        run: |
+          ulimit -c 0
+          make libhymalloc.so
+          taskset -c ${{ matrix.cpus }} make -j4 check 2>&1 | tee check.log || true
+      # These six check an older way to release memory that is off now.  They
+      # have to be changed or removed before a release.  They fail with
+      # status 1; a crash or a timeout is not a known failure.
+      - name: Look for failures other than the known ones
+        if: always()
+        run: |
+          known='tst-trim-(join|overhead|overhead-mlock|resume|segments|walk)'
+          { echo '```'; grep -E '^(FAIL|UNSUPPORTED):|^  unsupported:' check.log || true
+            grep -E ' passed, .* failed, ' check.log; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -qE '^[0-9]+ passed, ' check.log
+          ! grep '^FAIL:' check.log | grep -vE "^FAIL: $known \([a-z]+\) \(status 1\)$"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tests-${{ matrix.os }}-${{ matrix.cpus }}
+          path: check.log
+
+  timing:
+    name: timing (${{ matrix.os }}, batch ${{ matrix.batch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        batch: [1, 2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: v0.3.0
+          path: old
+      - uses: actions/checkout@v7
+        with:
+          repository: daanx/mimalloc-bench
+          ref: 79054440fe3de71e812dd53fbdae2d294cc96c67
+          path: mimalloc-bench
+      - name: Show the machine
+        run: |
+          mkdir out
+          { lscpu; free -m; uname -r; gcc --version | head -1; getconf PAGESIZE; } | tee out/machine
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+      - name: Build
+        run: |
+          make libhymalloc.so
+          make -C old libhymalloc.so
+          sh bench/programs/build.sh mimalloc-bench/bench bin
+          sha256sum libhymalloc.so old/libhymalloc.so | tee out/sums
+      # "same" is the same file as "new": what differs between them is noise.
+      - name: Measure
+        run: |
+          python3 bench/programs/run.py mimalloc-bench/bench bin 12 710${{ matrix.batch }} 4 \
+            old=old/libhymalloc.so new=libhymalloc.so same=libhymalloc.so \
+            > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
+      - name: Report
+        run: |
+          { echo '```'; grep 'Model name' out/machine || true
+            python3 bench/programs/report.py out/output out/errors new
+            python3 bench/programs/report.py out/output out/errors old
+            echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: timing-${{ matrix.os }}-${{ matrix.batch }}
+          path: out
