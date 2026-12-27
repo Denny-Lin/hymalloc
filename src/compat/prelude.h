@@ -74,6 +74,10 @@ extern void hymalloc_fatal (const char *message)
   __attribute__ ((noreturn)) attribute_hidden;
 #define __libc_message(format, message) hymalloc_fatal (message)
 #define __libc_fatal(message) hymalloc_fatal (message)
+/* That of the C library can call malloc, and an arena is locked then.  */
+#include <assert.h>
+#define __assert_fail(assertion, file, line, function) \
+  hymalloc_fatal ("assertion failed: " assertion)
 
 /* The default size of transparent huge pages, as in the sysdeps
    directories of glibc.  */

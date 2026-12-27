@@ -1,5 +1,6 @@
 /* Changed after glibc-2.44:
    2026-11-28 Hungyu Lin <dennylin0707@gmail.com>: malloc: Release idle free pages automatically
+   2026-12-25 Hungyu Lin <dennylin0707@gmail.com>: malloc: Open the heaps of threads in steps of whole huge pages
    See SOURCE in the top directory of these files.  */
 
 /* Malloc implementation for multiple threads without lock contention.
@@ -75,11 +76,12 @@ typedef struct _heap_info
   size_t size;   /* Current size in bytes. */
   size_t mprotect_size; /* Size in bytes that has been mprotected
                            PROT_READ|PROT_WRITE.  */
+  size_t used_size; /* The largest SIZE.  What is beyond is zero.  */
   size_t pagesize; /* Page size used when allocating the arena.  */
   /* Make sure the following data is properly aligned, particularly
      that sizeof (heap_info) + 2 * SIZE_SZ is a multiple of
      MALLOC_ALIGNMENT. */
-  char pad[-3 * SIZE_SZ & MALLOC_ALIGN_MASK];
+  char pad[-4 * SIZE_SZ & MALLOC_ALIGN_MASK];
 } heap_info;
 
 /* Get a compile-time error if the heap_info padding is not correct
@@ -347,12 +349,94 @@ dump_heap (heap_info *heap)
    multiple threads, but only one will succeed.  */
 static char *aligned_heap_area;
 
+/* The size of a huge page.
+   TO LEARN: computed from the size of a page, since a table of pages has 8 bytes
+   for each and fills a page itself: 2, 32 and 512 MiB for pages of 4, 16 and 64
+   KiB.  It is 1 MiB on s390x, and 2 MiB on some POWER machines with pages of 64
+   KiB, not tested.  From: the file hpage_pmd_size of the system, but a program
+   can forbid itself to open files.  */
+static size_t
+heap_huge_page (void)
+{
+  return GLRO (dl_pagesize) * (GLRO (dl_pagesize) / 8);
+}
+
+/* How much of a heap to make accessible if SIZE bytes of it are needed and its
+   arena has USED bytes so far, see heap_used.  Not only what is needed now,
+   since the call can have to wait for other threads of the program, and since
+   the system uses a huge page only if all of it is accessible when it is first
+   written.  As much again as is used, until that is a huge page, and then whole
+   huge pages, so that a program with little memory does not get them.  What is
+   not written yet is not used memory, except in a huge page that was written
+   elsewhere and after mlockall, but counts with RLIMIT_DATA and
+   vm.overcommit_memory=2.
+   TO LEARN: this is learning from what the arena has used.  That it is as much
+   again, and not half as much, is an estimate: about half of the memory is
+   unused then at most.  With pages of 16 or 64 KiB a huge page is as large as
+   half a heap or larger, so that few programs get one.  From: how much of the
+   huge pages is written.  */
+static size_t
+heap_open (size_t size, size_t used)
+{
+  size_t step = (size_t) 1 << (stdc_bit_width (MAX (used, GLRO (dl_pagesize)))
+			       - 1);
+  return MIN (ALIGN_UP (size, MIN (step, heap_huge_page ())),
+	      heap_max_size ());
+}
+
+/* What AV has used, for heap_open, when its last heap H is to grow or to be
+   followed by another one.  The next huge page would be mostly unused if the
+   threads that share AV use less than one each, or if the program did not use
+   most of what it got before.  Then the heap is opened in steps of half of one
+   at most, so that the system does not use it.  A slab that is as large as such
+   a step itself can still get one.
+   Not used are the free blocks of slabs.  A slab that was just made is always
+   mostly free, so look at all that was added since H had half its size.  Blocks
+   that the program has, but hardly writes to, are not noticed: only the system
+   knows that, and a program can forbid itself the call for it.
+   TO LEARN: this is learning from what the program has done before.  The halves
+   are not estimates: more than half is most of it, half the size of H is when
+   heap_open would have promised as much again, and half a huge page is the
+   largest power of 2 that is not a whole one.  All depend on the size of a huge
+   page or of H, whatever these are on a machine.  From: how much memory the
+   program has in blocks, and how much of it in RSS.  */
+static size_t
+heap_used (mstate av, heap_info *h)
+{
+  size_t used = av->system_mem, huge = heap_huge_page ();
+  uintptr_t end = (uintptr_t) h + h->size;
+  size_t added = MAX (h->size / 2, MIN (h->size, huge));
+  if (used / MAX (atomic_load_relaxed (&av->attached_threads), 1) < huge
+      || small_free_bytes (end - added, end) > added / 2)
+    return MIN (used, huge / 2);
+  av->huge = true;
+  return used;
+}
+
+/* Give the pages from LO to HI, in free memory of AV, back to the system.  A
+   huge page of which only a part is given back would stay in memory as a whole
+   until the system needs memory: the process does not have it any more, but its
+   container does.  Linux splits it if MADV_FREE is used for a part of it.  */
+static int
+heap_release (mstate av, uintptr_t lo, uintptr_t hi)
+{
+  if (av->huge && lo < hi)
+    {
+      size_t huge = heap_huge_page (), pagesize = GLRO (dl_pagesize);
+      if (lo % huge != 0)
+	__madvise ((void *) lo, pagesize, MADV_FREE);
+      if (hi % huge != 0 && (lo % huge == 0 || hi / huge != lo / huge))
+	__madvise ((void *) (hi - pagesize), pagesize, MADV_FREE);
+    }
+  return __madvise ((void *) lo, hi - lo, MADV_DONTNEED);
+}
+
 /* Create a new heap.  size is automatically rounded up to a multiple
-   of the page size. */
+   of the page size.  Its arena has USED bytes so far, see heap_used.  */
 
 static heap_info *
 alloc_new_heap  (size_t size, size_t top_pad, size_t pagesize,
-		 int mmap_flags)
+		 int mmap_flags, size_t used)
 {
   char *p1, *p2;
   unsigned long ul;
@@ -414,27 +498,29 @@ alloc_new_heap  (size_t size, size_t top_pad, size_t pagesize,
             }
         }
     }
-  if (__mprotect (p2, size, extra_mmap_prot | PROT_READ | PROT_WRITE) != 0)
+  size_t open = heap_open (size, used);
+  if (__mprotect (p2, open, extra_mmap_prot | PROT_READ | PROT_WRITE) != 0)
     {
       __munmap (p2, max_size);
       return NULL;
     }
 
   /* Only consider the actual usable range.  */
-  __set_vma_name (p2, size, " glibc: malloc arena");
+  __set_vma_name (p2, open, " glibc: malloc arena");
 
   madvise_thp (p2, size);
 
   h = (heap_info *) p2;
   h->size = size;
-  h->mprotect_size = size;
+  h->mprotect_size = open;
+  h->used_size = size;
   h->pagesize = pagesize;
   LIBC_PROBE (memory_heap_new, 2, h, h->size);
   return h;
 }
 
 static heap_info *
-new_heap (size_t size, size_t top_pad)
+new_heap (size_t size, size_t top_pad, size_t used)
 {
   bool use_hugepage = mp_.hp_pagesize != 0;
   size_t pagesize = use_hugepage ? mp_.hp_pagesize : mp_.thp_pagesize;
@@ -442,11 +528,11 @@ new_heap (size_t size, size_t top_pad)
   if (pagesize != 0 && pagesize <= heap_max_size ())
     {
       heap_info *h = alloc_new_heap (size, top_pad, pagesize,
-				     use_hugepage ? mp_.hp_flags : 0);
+				     use_hugepage ? mp_.hp_flags : 0, used);
       if (h != NULL)
 	return h;
     }
-  return alloc_new_heap (size, top_pad, GLRO (dl_pagesize), 0);
+  return alloc_new_heap (size, top_pad, GLRO (dl_pagesize), 0, used);
 }
 
 /* Grow a heap.  size is automatically rounded up to a
@@ -466,17 +552,19 @@ grow_heap (heap_info *h, long diff)
 
   if ((unsigned long) new_size > h->mprotect_size)
     {
+      size_t size = heap_open (new_size, heap_used (h->ar_ptr, h));
       if (__mprotect ((char *) h + h->mprotect_size,
-                      (unsigned long) new_size - h->mprotect_size,
+                      size - h->mprotect_size,
                       extra_mmap_prot | PROT_READ | PROT_WRITE) != 0)
         return -2;
 
-      h->mprotect_size = new_size;
+      h->mprotect_size = size;
     }
 
   madvise_thp (h, new_size);
 
   h->size = new_size;
+  h->used_size = MAX (h->used_size, h->size);
   LIBC_PROBE (memory_heap_more, 2, h, h->size);
   return 0;
 }
@@ -496,14 +584,22 @@ shrink_heap (heap_info *h, long diff)
      inaccessible.  See malloc-sysdep.h to know when this is true.  */
   if (__glibc_unlikely (check_may_shrink_heap ()))
     {
-      if ((char *) MMAP ((char *) h + new_size, diff, PROT_NONE,
-                         MAP_FIXED) == (char *) MAP_FAILED)
+      /* With what grow_heap has made accessible in advance.  */
+      if ((char *) MMAP ((char *) h + new_size, h->mprotect_size - new_size,
+                         PROT_NONE, MAP_FIXED) == (char *) MAP_FAILED)
         return -2;
 
       h->mprotect_size = new_size;
+      h->used_size = new_size;
     }
   else
-    __madvise ((char *) h + new_size, diff, MADV_DONTNEED);
+    {
+      /* With the rest of the huge page in which the heap ended: the system can
+	 have used all of it.  */
+      size_t end = MIN (ALIGN_UP (h->size, heap_huge_page ()),
+			h->mprotect_size);
+      heap_release (h->ar_ptr, (uintptr_t) h + new_size, (uintptr_t) h + end);
+    }
   /*fprintf(stderr, "shrink %p %08lx\n", h, new_size);*/
 
   h->size = new_size;
@@ -511,10 +607,11 @@ shrink_heap (heap_info *h, long diff)
   return 0;
 }
 
-/* Delete a heap. */
+/* Delete a heap.  With STEP, only one, or shorten it whatever the trim
+   threshold is.  */
 
 static int
-heap_trim (heap_info *heap, size_t pad)
+heap_trim (heap_info *heap, size_t pad, bool step)
 {
   mstate ar_ptr = heap->ar_ptr;
   mchunkptr top_chunk = top (ar_ptr), p;
@@ -522,8 +619,10 @@ heap_trim (heap_info *heap, size_t pad)
   long new_size, top_size, top_area, extra, prev_size, misalign;
   size_t max_size = heap_max_size ();
 
-  /* Can this heap go away completely? */
-  while (top_chunk == chunk_at_offset (heap, sizeof (*heap)))
+  /* Can this heap go away completely?  Not if some of the top chunk is to be
+     kept.  */
+  while ((!step || pad <= mp_.top_pad)
+	 && top_chunk == chunk_at_offset (heap, sizeof (*heap)))
     {
       prev_heap = heap->prev;
       prev_size = prev_heap->size - (MINSIZE - 2 * SIZE_SZ);
@@ -563,14 +662,17 @@ heap_trim (heap_info *heap, size_t pad)
       if (__glibc_unlikely (trim_enabled ()) && free_size != 0)
         trim_note_top (ar_ptr, p, free_size);
       /*check_chunk(ar_ptr, top_chunk);*/
+      /* What can go next depends on what was free in that heap.  */
+      if (step)
+	return 1;
     }
 
   /* Uses similar logic for per-thread arenas as the main arena with systrim
      and _int_free by preserving the top pad and rounding down to the nearest
      page.  */
   top_size = chunksize (top_chunk);
-  if ((unsigned long)(top_size) <
-      (unsigned long)(mp_.trim_threshold))
+  if (!step
+      && (unsigned long)(top_size) < (unsigned long)(mp_.trim_threshold))
     return 0;
 
   top_area = top_size - MINSIZE - 1;
@@ -622,13 +724,14 @@ _int_new_arena (size_t size)
   unsigned long misalign;
 
   h = new_heap (size + (sizeof (*h) + sizeof (*a) + MALLOC_ALIGNMENT),
-                mp_.top_pad);
+                mp_.top_pad, 0);
   if (!h)
     {
       /* Maybe size is too large to fit in a single heap.  So, just try
          to create a minimally-sized arena and let _int_malloc() attempt
          to deal with the large request via mmap_chunk().  */
-      h = new_heap (sizeof (*h) + sizeof (*a) + MALLOC_ALIGNMENT, mp_.top_pad);
+      h = new_heap (sizeof (*h) + sizeof (*a) + MALLOC_ALIGNMENT, mp_.top_pad,
+		    0);
       if (!h)
         return NULL;
     }
@@ -881,6 +984,19 @@ __malloc_arena_thread_freeres (void)
 
   if (a != NULL)
     {
+      /* line_after_free does not trim the top chunk later if no thread frees
+	 in this arena, and small_release_ended needs another thread that frees
+	 blocks.  The lock makes sure that every free is either before
+	 this or finds no attached thread, and that of threads that end
+	 together one is the last here.  */
+      bool release = line_enabled ();
+      if (release)
+	{
+	  __libc_lock_lock (a->mutex);
+	  if (atomic_load_relaxed (&a->attached_threads) == 1)
+	    line_last_thread (a);
+	}
+
       __libc_lock_lock (free_list_lock);
       /* If this was the last attached thread for this arena, put the
 	 arena on the free list.  */
@@ -891,6 +1007,8 @@ __malloc_arena_thread_freeres (void)
 	  free_list = a;
 	}
       __libc_lock_unlock (free_list_lock);
+      if (release)
+	__libc_lock_unlock (a->mutex);
     }
 }
 

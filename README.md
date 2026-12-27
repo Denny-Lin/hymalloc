@@ -1,5 +1,11 @@
 # hymalloc
 
+> [!WARNING]
+> **This branch is under test and is not a release.** Blocks of up to
+> 64 KiB come from new code, `src/small.c`, which is still being reviewed.
+> Use a [release](https://github.com/Denny-Lin/hymalloc/releases) instead.
+> The rest of this page describes v0.3.0, not this branch.
+
 hymalloc is a glibc-based `malloc` for Linux. It learns how soon your
 program reuses freed memory and returns idle pages to the system.
 Try it with `LD_PRELOAD` without changing your code.

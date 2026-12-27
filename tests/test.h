@@ -9,9 +9,11 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <malloc.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysinfo.h>
 #include <unistd.h>
 
 #define FAIL(...)							      \
@@ -58,6 +60,46 @@ count_arenas (void)
       n++;
   fclose (f);
   return n;
+}
+
+/* The limit for arenas that the user has set, or 0.  */
+static inline int
+arena_max (void)
+{
+  const char *t = getenv ("GLIBC_TUNABLES");
+  t = t != NULL ? strstr (t, "glibc.malloc.arena_max=") : NULL;
+  if (t != NULL)
+    return atoi (strchr (t, '=') + 1);
+  t = getenv ("MALLOC_ARENA_MAX");
+  return t != NULL ? atoi (t) : 0;
+}
+
+/* As many threads can have slabs of their own.  */
+static inline int
+parts (void)
+{
+  static int n;
+  cpu_set_t set;
+  if (n == 0)
+    {
+      n = get_nprocs ();
+      if (sched_getaffinity (0, sizeof set, &set) == 0
+	  && CPU_COUNT (&set) < n)
+	n = CPU_COUNT (&set);
+      if (arena_max () != 0 && arena_max () < n)
+	n = arena_max ();
+    }
+  return n;
+}
+
+/* With these settings, all blocks come from malloc.c.  */
+static inline int
+no_slabs (void)
+{
+  const char *t = getenv ("GLIBC_TUNABLES");
+  return (getenv ("MALLOC_PERTURB_") != NULL
+	  || (t != NULL && (strstr (t, "glibc.malloc.tcache_count=0") != NULL
+			    || strstr (t, "glibc.malloc.perturb=") != NULL)));
 }
 
 /* Return P as a pointer that the compiler does not track, to look at

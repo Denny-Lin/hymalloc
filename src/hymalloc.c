@@ -4,9 +4,9 @@
 
    Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
 
-   The malloc sources in glibc/ are copied from the glibc branch by
-   scripts/sync-glibc.sh; compat/ provides what they take from the rest
-   of glibc.  This file sets up malloc, which glibc does
+   The malloc sources in glibc/ come from the glibc branch, see SOURCE
+   there; compat/ provides what they take from the rest of glibc.
+   small.c has the blocks of up to 64 KiB.  This file sets up malloc, which glibc does
    at startup, frees the cache and arena of each thread when it exits,
    which glibc does in its thread exit, and locks malloc across fork,
    which glibc does in fork.
@@ -35,6 +35,7 @@
 #include <sys/auxv.h>
 
 #include "version.h"
+#include "small.c"
 
 #define HYMALLOC_EXPORT __attribute__ ((visibility ("default")))
 
@@ -64,13 +65,15 @@ static const char hymalloc_banner[] __attribute__ ((used)) =
   "For bug reporting instructions, please see:\n"
   "<" HYMALLOC_URL "/issues>.\n";
 
+/* Not with write, where a thread that is to be cancelled would end, with the
+   error not reported and its locks not released.  */
 static void
 hymalloc_write (const char *s)
 {
   size_t n = strlen (s);
   while (n > 0)
     {
-      ssize_t w = write (STDERR_FILENO, s, n);
+      ssize_t w = syscall (SYS_write, STDERR_FILENO, s, n);
       if (w <= 0)
 	break;
       s += w;
@@ -150,7 +153,9 @@ static struct hymalloc_tunable hymalloc_tunables[] =
   { "tcache_count", NULL, false, 0, SIZE_MAX },
   { "hugetlb", NULL, false, 0, SIZE_MAX },
   /* 1% unless set: in glibc the default is 0, which leaves malloc as it
-     was, but a program loads this library to have memory released.  */
+     was, but a program loads this library to have memory released.
+     TO LEARN: not wanted.  It is what the user allows the release to take, on
+     any machine.  1000 is all of the time, so that more has no meaning.  */
   { "trim_overhead", NULL, true, 0, 1000, true, 10 },
 };
 
@@ -359,13 +364,18 @@ extern void _IO_list_resetlock (void);
 /* Whether the calling thread holds the locks of malloc for fork.  */
 static __thread bool hymalloc_fork_locked attribute_tls_model_ie;
 
+/* As in glibc, a program with one thread takes no lock.  Otherwise a signal
+   handler that calls fork while the program is in fork or malloc_trim would
+   wait for a lock that its own thread holds.  */
 static void
 hymalloc_fork_prepare (void)
 {
-  if (__atomic_load_n (&hymalloc_state, __ATOMIC_ACQUIRE) == 2)
+  if (__atomic_load_n (&hymalloc_state, __ATOMIC_ACQUIRE) == 2
+      && !SINGLE_THREAD_P)
     {
       _IO_list_lock ();
       __malloc_fork_lock_parent ();
+      small_fork_lock ();
       hymalloc_fork_locked = true;
     }
 }
@@ -376,6 +386,7 @@ hymalloc_fork_parent (void)
   if (hymalloc_fork_locked)
     {
       hymalloc_fork_locked = false;
+      small_fork_unlock ();
       __malloc_fork_unlock_parent ();
       _IO_list_unlock ();
     }
@@ -387,6 +398,7 @@ hymalloc_fork_child (void)
   if (hymalloc_fork_locked)
     {
       hymalloc_fork_locked = false;
+      small_fork_child ();
       __malloc_fork_unlock_child ();
       _IO_list_resetlock ();
     }
@@ -414,6 +426,7 @@ static void __attribute__ ((noinline, cold))
 hymalloc_release_thread_arena (void)
 {
   int err = errno;
+  small_detach ();
   __malloc_arena_thread_freeres ();
   __set_errno (err);
 }
@@ -448,6 +461,7 @@ hymalloc_setup (void)
   hymalloc_secure = getauxval (AT_SECURE) != 0;
   hymalloc_tunables_init ();
   __ptmalloc_init ();
+  small_setup ();
   hymalloc_has_key = pthread_key_create (&hymalloc_key, hymalloc_thread_exit) == 0;
   __atomic_store_n (&hymalloc_state, 2, __ATOMIC_RELEASE);
 
@@ -507,31 +521,115 @@ hymalloc_thread_enter (void)
     return (call);							      \
   } while (0)
 
-/* The public functions.  */
+/* The same for a call that returns a block of SIZE.  If there is no memory for
+   it, that which small.c keeps of other sizes can be enough.  */
+#define HYMALLOC_RETURN_BLOCK(size, call)				      \
+  do {									      \
+    bool stays = hymalloc_thread_enter ();				      \
+    void *block = (call);						      \
+    if (__glibc_unlikely (block == NULL) && errno == ENOMEM		      \
+	&& (size) <= PTRDIFF_MAX)					      \
+      {									      \
+	small_give_back ();						      \
+	block = (call);							      \
+      }									      \
+    if (__glibc_unlikely (!stays))					      \
+      hymalloc_release_thread_arena ();					      \
+    return block;							      \
+  } while (0)
+
+/* The public functions.  What malloc, free and calloc rarely do is in functions
+   of its own, so that they need no stack frame otherwise.  */
+
+static void * __attribute_noinline__
+hymalloc_malloc_rest (size_t bytes)
+{
+  if (bytes - 1 < SMALL_MAX)
+    {
+      void *mem = small_malloc_slow (small_class (bytes));
+      if (__glibc_likely (mem != NULL))
+	return mem;
+    }
+  HYMALLOC_RETURN_BLOCK (bytes, hymalloc_glibc_malloc (bytes));
+}
+
+static void __attribute_noinline__
+hymalloc_free_rest (void *mem)
+{
+  if (mem == NULL)
+    return;
+  hymalloc_thread_enter ();
+  hymalloc_glibc_free (mem);
+  if (__glibc_unlikely (--small_skips < 0))
+    small_release_idle (NULL);
+}
+
+static void * __attribute_noinline__
+hymalloc_calloc_rest (size_t n, size_t elem_size)
+{
+  size_t bytes;
+  if (__builtin_mul_overflow (n, elem_size, &bytes))
+    bytes = SIZE_MAX;
+  else if (bytes - 1 < SMALL_MAX)
+    {
+      void *mem = small_malloc_slow (small_class (bytes));
+      if (__glibc_likely (mem != NULL))
+	return memset (mem, 0, small_round (bytes));
+    }
+  HYMALLOC_RETURN_BLOCK (bytes, hymalloc_glibc_calloc (n, elem_size));
+}
 
 HYMALLOC_EXPORT void *
 malloc (size_t bytes)
 {
-  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_malloc (bytes));
+  if (__glibc_likely (bytes - 1 < SMALL_MAX))
+    {
+      void *mem = small_malloc (small_class (bytes));
+      if (__glibc_likely (mem != NULL))
+	return mem;
+    }
+  return hymalloc_malloc_rest (bytes);
 }
 
 HYMALLOC_EXPORT void
 free (void *mem)
 {
-  hymalloc_thread_enter ();
-  hymalloc_glibc_free (mem);
+  unsigned int kind = small_kind_of (mem);
+  if (__glibc_likely (kind != 0))
+    return small_free (mem, kind - 1);
+  return hymalloc_free_rest (mem);
 }
 
 HYMALLOC_EXPORT void *
 calloc (size_t n, size_t elem_size)
 {
-  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_calloc (n, elem_size));
+  size_t bytes;
+  if (__glibc_likely (!__builtin_mul_overflow (n, elem_size, &bytes)
+		      && bytes - 1 < SMALL_MAX))
+    {
+      void *mem = small_malloc (small_class (bytes));
+      if (__glibc_likely (mem != NULL))
+	return memset (mem, 0, small_round (bytes));
+    }
+  return hymalloc_calloc_rest (n, elem_size);
 }
 
 HYMALLOC_EXPORT void *
 realloc (void *oldmem, size_t bytes)
 {
-  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_realloc (oldmem, bytes));
+  if (oldmem == NULL)
+    return malloc (bytes);
+  unsigned int kind = small_kind_of (oldmem);
+  if (kind != 0)
+    {
+      if (bytes != 0)
+	return small_realloc (oldmem, kind, bytes);
+      small_free (oldmem, kind - 1);
+      return NULL;
+    }
+  if (bytes == 0)
+    HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_realloc (oldmem, bytes));
+  HYMALLOC_RETURN_BLOCK (bytes, hymalloc_glibc_realloc (oldmem, bytes));
 }
 
 HYMALLOC_EXPORT void *
@@ -549,51 +647,86 @@ reallocarray (void *oldmem, size_t nmemb, size_t elem_size)
 HYMALLOC_EXPORT void *
 memalign (size_t alignment, size_t bytes)
 {
-  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_memalign (alignment, bytes));
+  if (bytes - 1 < SMALL_MAX)
+    {
+      void *mem = small_memalign (alignment, bytes);
+      if (mem != NULL)
+	return mem;
+    }
+  HYMALLOC_RETURN_BLOCK (bytes,
+			 hymalloc_glibc_memalign (alignment, bytes));
 }
 
 HYMALLOC_EXPORT int
 posix_memalign (void **memptr, size_t alignment, size_t size)
 {
-  HYMALLOC_RETURN_ALLOCATION (
-    hymalloc_glibc_posix_memalign (memptr, alignment, size));
+  if (size - 1 < SMALL_MAX && alignment >= sizeof (void *))
+    {
+      void *mem = small_memalign (alignment, size);
+      if (mem != NULL)
+	{
+	  *memptr = mem;
+	  return 0;
+	}
+    }
+  bool stays = hymalloc_thread_enter ();
+  int result = hymalloc_glibc_posix_memalign (memptr, alignment, size);
+  if (__glibc_unlikely (result == ENOMEM) && size <= PTRDIFF_MAX)
+    {
+      small_give_back ();
+      result = hymalloc_glibc_posix_memalign (memptr, alignment, size);
+    }
+  if (__glibc_unlikely (!stays))
+    hymalloc_release_thread_arena ();
+  return result;
 }
 
 HYMALLOC_EXPORT void *
 aligned_alloc (size_t alignment, size_t bytes)
 {
-  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_aligned_alloc (alignment, bytes));
+  if (bytes - 1 < SMALL_MAX)
+    {
+      void *mem = small_memalign (alignment, bytes);
+      if (mem != NULL)
+	return mem;
+    }
+  HYMALLOC_RETURN_BLOCK (bytes,
+			 hymalloc_glibc_aligned_alloc (alignment, bytes));
 }
 
 HYMALLOC_EXPORT void *
 valloc (size_t bytes)
 {
-  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_valloc (bytes));
+  HYMALLOC_RETURN_BLOCK (bytes, hymalloc_glibc_valloc (bytes));
 }
 
 HYMALLOC_EXPORT void *
 pvalloc (size_t bytes)
 {
-  HYMALLOC_RETURN_ALLOCATION (hymalloc_glibc_pvalloc (bytes));
+  HYMALLOC_RETURN_BLOCK (bytes, hymalloc_glibc_pvalloc (bytes));
 }
 
 HYMALLOC_EXPORT void
 free_sized (void *mem, size_t size)
 {
-  hymalloc_thread_enter ();
-  hymalloc_glibc_free_sized (mem, size);
+  (void) size;
+  free (mem);
 }
 
 HYMALLOC_EXPORT void
 free_aligned_sized (void *mem, size_t alignment, size_t size)
 {
-  hymalloc_thread_enter ();
-  hymalloc_glibc_free_aligned_sized (mem, alignment, size);
+  (void) alignment;
+  (void) size;
+  free (mem);
 }
 
 HYMALLOC_EXPORT size_t
 malloc_usable_size (void *mem)
 {
+  unsigned int kind = small_kind_of (mem);
+  if (kind != 0)
+    return small_size (kind);
   hymalloc_thread_enter ();
   return __malloc_usable_size (mem);
 }
@@ -602,14 +735,20 @@ HYMALLOC_EXPORT int
 malloc_trim (size_t pad)
 {
   hymalloc_thread_enter ();
-  return __malloc_trim (pad);
+  bool released = small_trim ();
+  return __malloc_trim (pad) | released;
 }
 
 HYMALLOC_EXPORT int
 mallopt (int param, int value)
 {
   hymalloc_thread_enter ();
-  return __libc_mallopt (param, value);
+  int result = __libc_mallopt (param, value);
+  /* Have the next blocks of this thread filled.  Other threads notice it when
+     they need more blocks.  */
+  if (perturb_byte != 0)
+    small_detach ();
+  return result;
 }
 
 HYMALLOC_EXPORT struct mallinfo
@@ -653,3 +792,5 @@ HYMALLOC_ALIAS (memalign, __libc_memalign)
 HYMALLOC_ALIAS (valloc, __libc_valloc)
 HYMALLOC_ALIAS (pvalloc, __libc_pvalloc)
 HYMALLOC_ALIAS (posix_memalign, __posix_memalign)
+
+#include "cxx.c"

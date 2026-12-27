@@ -3,3 +3,13 @@ that they change start with the list of the changes:
   malloc: Factor out page release from mtrim
   malloc: Let release_free_pages report a failed madvise
   malloc: Release idle free pages automatically
+
+The local version of malloc/malloc.c also combines adjacent release
+steps using observed costs. A later free can start a fresh scan when
+the interval has elapsed and enough credit is available.  This code is
+still there, but is turned off.
+
+After that, malloc/malloc.c and malloc/arena.c were changed here only: large
+free chunks are kept in the order of their address, what to keep of them is
+learned, and ../small.c takes the memory for blocks of up to 64 KiB from
+them.  scripts/sync-glibc.sh would undo these changes.

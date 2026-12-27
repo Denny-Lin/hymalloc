@@ -2,6 +2,9 @@
    2026-11-26 Hungyu Lin <dennylin0707@gmail.com>: malloc: Factor out page release from mtrim
    2026-11-26 Hungyu Lin <dennylin0707@gmail.com>: malloc: Let release_free_pages report a failed madvise
    2026-11-28 Hungyu Lin <dennylin0707@gmail.com>: malloc: Release idle free pages automatically
+   2026-12-18 and 2026-12-22 Hungyu Lin <dennylin0707@gmail.com>: malloc: Combine adjacent release steps using measured page costs and time left
+   2026-12-24 and 2026-12-25 Hungyu Lin <dennylin0707@gmail.com>: malloc: Keep large free chunks in order of their address and learn how much of them to keep, and take the memory for the blocks of small.c from them
+   2026-12-26 Hungyu Lin <dennylin0707@gmail.com>: malloc: Start large mapped blocks at the boundary of a huge page
    See SOURCE in the top directory of these files.  */
 
 /* Malloc implementation for multiple threads without lock contention.
@@ -944,12 +947,14 @@ static void _int_free_chunk (mstate, mchunkptr, INTERNAL_SIZE_T);
 static void _int_free_merge_chunk (mstate, mchunkptr, INTERNAL_SIZE_T);
 static INTERNAL_SIZE_T _int_free_create_chunk (mstate,
 					       mchunkptr, INTERNAL_SIZE_T,
-					       mchunkptr, INTERNAL_SIZE_T);
+					       mchunkptr, INTERNAL_SIZE_T,
+					       INTERNAL_SIZE_T);
 static void _int_free_maybe_trim (mstate, INTERNAL_SIZE_T);
 static void trim_note_freed (mstate, mchunkptr, INTERNAL_SIZE_T,
 			     INTERNAL_SIZE_T, INTERNAL_SIZE_T);
 static void trim_after_free (mstate);
-static int release_free_pages (mchunkptr, INTERNAL_SIZE_T, size_t, size_t);
+static int release_free_pages (mstate, mchunkptr, INTERNAL_SIZE_T, size_t,
+			       size_t);
 static void*  _int_realloc(mstate, mchunkptr, INTERNAL_SIZE_T,
 			   INTERNAL_SIZE_T);
 static void*  _int_memalign(mstate, size_t, size_t);
@@ -1433,8 +1438,12 @@ typedef struct malloc_chunk *mbinptr;
 #define bin_index(sz) \
   ((in_smallbin_range (sz)) ? smallbin_index (sz) : largebin_index (sz))
 
-/* Take a chunk off a bin list.  */
-static void
+static inline void trim_note_unlink (mstate av, mchunkptr p);
+static inline void line_note_unlink (mstate av, mchunkptr p);
+
+/* Take a chunk off a bin list.  Inline, because malloc and free of
+   blocks that do not fit in the per-thread cache use it all the time.  */
+static __always_inline void
 unlink_chunk (mstate av, mchunkptr p)
 {
   if (chunksize (p) != prev_size (next_chunk (p)))
@@ -1448,7 +1457,10 @@ unlink_chunk (mstate av, mchunkptr p)
 
   fd->bk = bk;
   bk->fd = fd;
-  if (!in_smallbin_range (chunksize_nomask (p)) && p->fd_nextsize != NULL)
+  if (in_smallbin_range (chunksize_nomask (p)))
+    return;
+  line_note_unlink (av, p);
+  if (p->fd_nextsize != NULL)
     {
       if (p->fd_nextsize->bk_nextsize != p
 	  || p->bk_nextsize->fd_nextsize != p)
@@ -1594,6 +1606,11 @@ unlink_chunk (mstate av, mchunkptr p)
    again or calls malloc_trim.
  */
 
+/* TO LEARN: the smallest free chunk of which pages are released.  64 KiB, from
+   glibc, where a free chunk of this size makes free look at the top chunk.
+   With pages of 64 KiB, a chunk of this size has at most one whole page.
+   From: the memory in smaller free chunks, and the time that releasing them
+   takes.  */
 #define TRIM_MIN_SIZE     ATTEMPT_TRIMMING_THRESHOLD
 #define TRIM_BUCKETS      12
 #define TRIM_DELAY_MAX    (1U << (TRIM_BUCKETS - 1))
@@ -1621,6 +1638,9 @@ unlink_chunk (mstate av, mchunkptr p)
 #define TRIM_CLOCK_CHUNKS 16
 /* Largest number of large frees that do not call trim_release_idle
    after one that read the clock, see trim_release_idle.  */
+/* TO LEARN: used by line_after_free and small.c too: calls to skip at most
+   before the next look at the clock.  An estimate: how many are skipped is
+   learned from whether the clock has gone on, and this is only the limit.  */
 #define TRIM_SKIP_MAX     256
 /* The budget that an arena has not spent is kept, up to the budget of
    this many windows, so that the memory freed after a peak is released
@@ -1655,6 +1675,13 @@ unlink_chunk (mstate av, mchunkptr p)
    ----------- Internal state representation and initialization -----------
  */
 
+
+/* The most uses that are remembered.
+   TO LEARN: not needed.  An estimate: if there are more, the two closest ones
+   are joined, and each takes 48 bytes in each arena.  line_prepare looks at
+   as many chunks at a time, also an estimate, so that the arena is not locked
+   for long.  */
+#define LINE_USES 64
 
 struct malloc_state
 {
@@ -1757,9 +1784,12 @@ struct malloc_state
   uintptr_t trim_held_to;
   /* The released part of the held range ends at trim_held_to.  */
   uintptr_t trim_held_released_from;
-  /* Next bin to look at for idle chunks, and whether to look at it from
-     its first chunk rather than from its last one.  */
+  /* Next bin to look at for idle chunks, and the chunk to go on from in
+     a large bin, or NULL to start from its last one.  The chunk can be
+     the bin itself if nothing is left to look at.  Look at the unsorted
+     bin from its first chunk if TRIM_FROM_FRONT.  */
   int trim_next_bin;
+  mchunkptr trim_next_chunk;
   bool trim_from_front;
   /* Whether the next probe for the fault cost looks at the bins from
      their first chunks, and the bin it starts at (0 at first,
@@ -1824,6 +1854,77 @@ struct malloc_state
      trim_reused, see trim_count_alloc.  */
   uint32_t trim_pending_pages;
   uint64_t trim_pending_freed;
+
+  /* Free chunks of TRIM_MIN_SIZE bytes or more are kept in two trees by
+     address instead of the bins, those below LINE in the first.  The
+     lowest chunk that fits is used first, so that the memory in use stays
+     together, and only pages at LINE or above are released, from the
+     highest address down.  All chunks of the first tree are below those
+     of the second.  */
+  struct line_node *line_root[2];
+  INTERNAL_SIZE_T line_free;		/* Bytes in the trees.  */
+  size_t line_count;			/* Chunks in the trees.  */
+  uintptr_t line;
+  uintptr_t line_high;			/* End of the highest use of the trees since
+					   LINE_CLOCK.  */
+  uintptr_t line_top;			/* End of the highest use of the top chunk
+					   since LINE_CLOCK that it had to grow
+					   for.  */
+  INTERNAL_SIZE_T line_peak;		/* Most bytes in use since LINE_CLOCK.  */
+  INTERNAL_SIZE_T line_released;	/* Bytes released in the trees.  */
+  uintptr_t line_rest;			/* The pages of the free chunk that
+					   line_outside returns are released from
+					   here on.  */
+  uintptr_t line_cut;			/* Its start when that was last recorded in
+					   LINE_HIGH.  */
+  /* When the program last used how much, from the most to the least and
+     from the oldest to the newest.  HIGH is the end of the highest use of
+     the trees since the entry before, and TOP that of the top chunk.  */
+  struct
+  {
+    INTERNAL_SIZE_T used;
+    uintptr_t high;
+    uint64_t high_time;			/* When that was, in ms.  */
+    uintptr_t top;
+    uint64_t top_time;			/* When it grew for that, in ms.  */
+    uint64_t time;			/* In ms, as is LINE_CLOCK.  */
+  } line_uses[LINE_USES];
+  int line_use_count;
+  INTERNAL_SIZE_T line_keep;		/* Bytes to keep, whether in use or not.  */
+  INTERNAL_SIZE_T line_again;		/* Most bytes in use when memory was needed
+					   again soon after its release.  */
+  uint64_t line_trust;			/* When LINE_AGAIN can be lowered, in ms.  */
+  uint64_t line_doubt;			/* How long it is kept after such a mistake.
+					   Doubles with each one.  */
+  INTERNAL_SIZE_T line_idle;		/* Most bytes in use that were not needed
+					   again for LINE_INTERVAL.  */
+  INTERNAL_SIZE_T line_back;		/* Bytes in use before less was kept, until
+					   they are in use again, or 0.  */
+  INTERNAL_SIZE_T line_low;		/* Least bytes kept since.  */
+  uint64_t line_back_time;		/* When they were last in use.  */
+  uint64_t line_gaps[3];		/* The last times until they were in use
+					   again, in ms.  */
+  unsigned int line_gap_count;
+  uintptr_t line_ready;			/* Free memory before this is ready for that.  */
+  /* TO LEARN: the 3 here and in line_gaps are not to be learned: the smallest
+     number with which one measurement that was disturbed does not count.  */
+  uint64_t line_costs[3];		/* The last measurements of the time to
+					   release 1024 pages and to get them back,
+					   in ns.  */
+  unsigned int line_cost_count;
+  uint64_t line_clock;
+  int line_skip;			/* Calls to skip before the next clock reading.  */
+  int line_skip_next;
+  uint64_t line_next;			/* When to release again, in ns.  */
+  uint64_t line_ended;			/* When the last thread ended, or 0.  */
+  uint64_t line_seen;			/* LINE_CLOCK when small_release_ended
+					   was here.  */
+
+  bool huge;				/* A heap was opened in steps of a whole huge
+					   page.  */
+  bool no_mmap;				/* A slab is being allocated: sysmalloc must
+					   not use mmap for a chunk of its own, nor
+					   have the new heap trimmed.  */
 };
 
 struct malloc_par
@@ -1854,6 +1955,8 @@ struct malloc_par
      it manually, at which point we need to disable any
      dynamic behavior. */
   int no_dyn_threshold;
+  /* The user has set the trim_threshold.  */
+  bool trim_threshold_set;
 
   /* Statistics */
   INTERNAL_SIZE_T mmapped_mem;
@@ -1928,6 +2031,7 @@ malloc_init_state (mstate av)
   set_noncontiguous (av);
 
   av->top = initial_top (av);
+  av->line = UINTPTR_MAX;
 }
 
 /*
@@ -1936,6 +2040,7 @@ malloc_init_state (mstate av)
 
 static void *sysmalloc (INTERNAL_SIZE_T, mstate);
 static int      systrim (size_t, mstate);
+static void     trim_top (mstate);
 
 
 /* -------------- Early definitions for debugging hooks ---------------- */
@@ -2063,7 +2168,949 @@ trim_prefix_end (mchunkptr p, uintptr_t first, uintptr_t end, size_t ps)
 static __always_inline bool
 trim_enabled (void)
 {
+  return false;
+}
+
+static __always_inline bool
+line_enabled (void)
+{
   return mp_.trim_overhead != 0;
+}
+
+/* The top chunk is kept and trimmed like other free memory, unless the user
+   has set a trim threshold.  */
+static __always_inline bool
+line_top_enabled (void)
+{
+  return line_enabled () && !mp_.trim_threshold_set;
+}
+
+/* A free chunk in a tree of its arena.  A tree is ordered by address and
+   is a heap by KEY, a hash of the address, which keeps it balanced.  */
+struct line_node
+{
+  struct malloc_chunk chunk;		/* FD and BK point to the chunk itself.  */
+  struct line_node *child[2];
+  struct line_node *parent;
+  INTERNAL_SIZE_T max;			/* Largest chunk in this subtree.  */
+  uintptr_t released;			/* The pages from here on are released.  */
+  uint32_t key;
+  uint16_t pieces;			/* Largest slab for which there is a place in
+					   a chunk of this subtree.  */
+  bool dirty;				/* This subtree has pages to release.  */
+};
+
+/* The slabs of small.c start at multiples of this and are multiples of it.
+   TO LEARN: not possible, since each free shifts by it.  The largest page
+   size of arm64, so that slabs have pages of their own on every machine.  */
+#define SMALL_PIECE_SHIFT 16
+#define SMALL_PIECE (1UL << SMALL_PIECE_SHIFT)
+
+/* How many of the bytes from START to END are in free blocks of slabs.  */
+static size_t small_free_bytes (uintptr_t start, uintptr_t end);
+static int heap_release (mstate av, uintptr_t lo, uintptr_t hi);
+
+/* Bytes to skip in a free chunk at P to get to the start of a slab.  They have
+   to be enough for a chunk of their own.  */
+static __always_inline size_t
+small_skip (mchunkptr p)
+{
+  size_t skip = -(uintptr_t) p % SMALL_PIECE;
+  return skip == 0 || skip >= MINSIZE ? skip : skip + SMALL_PIECE;
+}
+
+/* The largest slab for which there is a place in the free chunk P.  */
+static __always_inline unsigned int
+line_pieces (mchunkptr p)
+{
+  INTERNAL_SIZE_T size = chunksize (p), skip = small_skip (p);
+  return size < skip ? 0 : MIN ((size - skip) / SMALL_PIECE, UINT16_MAX);
+}
+
+/* Return true if the free chunk P is in a tree.  If the program has written
+   to it, unlink_chunk finds that.  */
+static __always_inline bool
+line_has (mchunkptr p)
+{
+  return p->fd == p;
+}
+
+/* The first page of N that can be released.  */
+static __always_inline uintptr_t
+line_first_page (struct line_node *n)
+{
+  return ALIGN_UP ((uintptr_t) (n + 1), GLRO (dl_pagesize));
+}
+
+static __always_inline bool
+line_node_dirty (struct line_node *n)
+{
+  return ALIGN_DOWN (n->released, GLRO (dl_pagesize)) > line_first_page (n);
+}
+
+/* Compute MAX, PIECES and DIRTY of N again.  Return true if one has
+   changed.  */
+static bool
+line_pull (struct line_node *n)
+{
+  INTERNAL_SIZE_T max = chunksize (&n->chunk);
+  unsigned int pieces = line_pieces (&n->chunk);
+  bool dirty = line_node_dirty (n);
+  for (int i = 0; i < 2; i++)
+    if (n->child[i] != NULL)
+      {
+	max = MAX (max, n->child[i]->max);
+	pieces = MAX (pieces, n->child[i]->pieces);
+	dirty |= n->child[i]->dirty;
+      }
+  bool changed = max != n->max || pieces != n->pieces || dirty != n->dirty;
+  n->max = max;
+  n->pieces = pieces;
+  n->dirty = dirty;
+  return changed;
+}
+
+/* Abort if CHILD, which can be NULL, does not point back to PARENT.  The
+   program can have written to memory that it has freed.  */
+static __always_inline void
+line_check (struct line_node *child, struct line_node *parent)
+{
+  if (child != NULL && __glibc_unlikely (child->parent != parent))
+    malloc_printerr ("corrupted tree of free chunks");
+}
+
+/* The subtree at N has changed; N can be NULL.  */
+static void
+line_pull_up (struct line_node *n)
+{
+  while (n != NULL && line_pull (n))
+    {
+      struct line_node *parent = n->parent;
+      if (parent != NULL && __glibc_unlikely (parent->child[0] != n
+					      && parent->child[1] != n))
+	malloc_printerr ("corrupted tree of free chunks");
+      n = parent;
+    }
+}
+
+/* Split the tree T into the chunks below ADDRESS and the others.  */
+static void
+line_split (struct line_node *t, uintptr_t address, struct line_node *parts[2])
+{
+  struct line_node **ends[2] = { &parts[0], &parts[1] };
+  struct line_node *last[2] = { NULL, NULL };
+  while (t != NULL)
+    {
+      int side = (uintptr_t) t >= address;
+      *ends[side] = t;
+      t->parent = last[side];
+      last[side] = t;
+      ends[side] = &t->child[!side];
+      line_check (*ends[side], t);
+      t = *ends[side];
+    }
+  for (int side = 0; side < 2; side++)
+    {
+      *ends[side] = NULL;
+      for (t = last[side]; t != NULL; t = t->parent)
+	line_pull (t);
+    }
+}
+
+/* Join two trees, all chunks of LOW being below those of HIGH.  */
+static struct line_node *
+line_join (struct line_node *low, struct line_node *high)
+{
+  struct line_node *root, *last = NULL, **link = &root;
+  while (low != NULL && high != NULL)
+    {
+      bool side = low->key < high->key;
+      struct line_node *t = side ? high : low;
+      *link = t;
+      t->parent = last;
+      last = t;
+      link = &t->child[!side];
+      line_check (*link, t);
+      if (side)
+	high = *link;
+      else
+	low = *link;
+    }
+  struct line_node *rest = low != NULL ? low : high;
+  *link = rest;
+  if (rest != NULL)
+    rest->parent = last;
+  for (; last != NULL; last = last->parent)
+    line_pull (last);
+  return root;
+}
+
+/* Move the line of AV to LINE.  */
+static void
+line_set (mstate av, uintptr_t line)
+{
+  struct line_node *parts[2];
+  bool lower = line < av->line;
+  line_split (av->line_root[!lower], line, parts);
+  if (lower)
+    {
+      av->line_root[0] = parts[0];
+      av->line_root[1] = line_join (parts[1], av->line_root[1]);
+    }
+  else
+    {
+      av->line_root[0] = line_join (av->line_root[0], parts[0]);
+      av->line_root[1] = parts[1];
+    }
+  av->line = line;
+}
+
+/* Return where the trees of AV point to N.  */
+static struct line_node **
+line_link (mstate av, struct line_node *n)
+{
+  struct line_node *parent = n->parent;
+  struct line_node **link = (parent == NULL ? &av->line_root[av->line_root[1] == n]
+			     : &parent->child[parent->child[1] == n]);
+  if (__glibc_unlikely (*link != n))
+    malloc_printerr ("corrupted tree of free chunks");
+  line_check (n->child[0], n);
+  line_check (n->child[1], n);
+  return link;
+}
+
+/* Put the free chunk P, with its head and foot set, into its tree.  Its
+   pages from RELEASED on are released.  */
+static void __attribute_noinline__
+line_insert (mstate av, mchunkptr p, uintptr_t released)
+{
+  struct line_node *n = (struct line_node *) p;
+  INTERNAL_SIZE_T size = chunksize (p);
+  /* A key that looks random keeps the tree flat.
+     TO LEARN: not possible.  Chunks start at multiples of 16, and the others
+     are constants of a common hash function for 64 bits, the same on all
+     machines.  */
+  uint64_t key = (uintptr_t) p >> 4;
+  key = (key ^ (key >> 32)) * 0xd6e8feb86659fd93;
+  key = (key ^ (key >> 32)) * 0xd6e8feb86659fd93;
+
+  p->fd = p->bk = p;
+  p->fd_nextsize = NULL;
+  n->released = MIN (released, (uintptr_t) p + size);
+  av->line_released += (uintptr_t) p + size - n->released;
+  n->key = key >> 32;
+  av->line_free += size;
+  av->line_count++;
+
+  struct line_node **link = &av->line_root[(uintptr_t) p >= av->line];
+  struct line_node *parent = NULL, *t;
+  while ((t = *link) != NULL)
+    {
+      line_check (t, parent);
+      if (t->key < n->key)
+	break;
+      parent = t;
+      link = &t->child[n > t];
+    }
+  line_split (t, (uintptr_t) n, n->child);
+  for (int i = 0; i < 2; i++)
+    if (n->child[i] != NULL)
+      n->child[i]->parent = n;
+  *link = n;
+  n->parent = parent;
+  line_pull (n);
+  line_pull_up (parent);
+}
+
+/* Chunk P leaves its tree.  */
+static void __attribute_noinline__
+line_remove (mstate av, mchunkptr p)
+{
+  struct line_node *n = (struct line_node *) p;
+  struct line_node **link = line_link (av, n);
+  struct line_node *t = line_join (n->child[0], n->child[1]);
+
+  *link = t;
+  if (t != NULL)
+    t->parent = n->parent;
+  line_pull_up (n->parent);
+
+  av->line_free -= chunksize (p);
+  av->line_released -= (uintptr_t) p + chunksize (p) - n->released;
+  av->line_count--;
+}
+
+static inline void
+line_note_unlink (mstate av, mchunkptr p)
+{
+  if (line_has (p))
+    line_remove (av, p);
+}
+
+/* The start of chunk N has moved to TO, up because it was split or down
+   because the memory before it was freed.  TO, now of SIZE bytes, takes the
+   place of N in the tree.  The two can overlap.  */
+static void
+line_move (mstate av, struct line_node *n, mchunkptr to, INTERNAL_SIZE_T size)
+{
+  struct line_node *r = (struct line_node *) to;
+  struct line_node **link = line_link (av, n);
+  struct line_node old = *n;
+
+  set_head (to, size | PREV_INUSE);
+  set_foot (to, size);
+  to->fd = to->bk = to;
+  to->fd_nextsize = NULL;
+  r->child[0] = old.child[0];
+  r->child[1] = old.child[1];
+  r->parent = old.parent;
+  r->max = old.max;
+  r->released = MAX (old.released, (uintptr_t) to);
+  av->line_released -= r->released - old.released;
+  r->key = old.key;
+  r->pieces = old.pieces;
+  r->dirty = old.dirty;
+  *link = r;
+  for (int i = 0; i < 2; i++)
+    if (r->child[i] != NULL)
+      r->child[i]->parent = r;
+  av->line_free -= (uintptr_t) to - (uintptr_t) n;
+  line_pull_up (r);
+}
+
+/* Chunk N in the tree has grown at its end by BYTES, and its head and foot
+   are set.  Its pages from RELEASED on are released.  */
+static void
+line_grow (mstate av, struct line_node *n, INTERNAL_SIZE_T bytes,
+	   uintptr_t released)
+{
+  uintptr_t end = (uintptr_t) n + chunksize (&n->chunk);
+  av->line_released -= end - bytes - n->released;
+  n->released = MIN (released, end);
+  av->line_released += end - n->released;
+  av->line_free += bytes;
+  line_pull_up (n);
+}
+
+/* Return the lowest chunk with NB bytes or more.  There must be one.  */
+static struct line_node *
+line_find (mstate av, INTERNAL_SIZE_T nb)
+{
+  struct line_node *n = av->line_root[0];
+  if (n == NULL || n->max < nb)
+    n = av->line_root[1];
+  for (;;)
+    {
+      if (n->child[0] != NULL && n->child[0]->max >= nb)
+	n = n->child[0];
+      else if (chunksize (&n->chunk) >= nb)
+	return n;
+      else
+	n = n->child[1];
+    }
+}
+
+/* Return the lowest chunk with a place for a slab of PIECES, or NULL.  */
+static struct line_node *
+line_find_slab (mstate av, unsigned int pieces)
+{
+  struct line_node *n = av->line_root[0];
+  if (n == NULL || n->pieces < pieces)
+    n = av->line_root[1];
+  if (n == NULL || n->pieces < pieces)
+    return NULL;
+  for (;;)
+    {
+      if (n->child[0] != NULL && n->child[0]->pieces >= pieces)
+	n = n->child[0];
+      else if (line_pieces (&n->chunk) >= pieces)
+	return n;
+      else
+	n = n->child[1];
+    }
+}
+
+/* Return the highest chunk with pages to release, or NULL.  */
+static struct line_node *
+line_find_dirty (mstate av)
+{
+  struct line_node *n = av->line_root[1];
+  if (n == NULL || !n->dirty)
+    n = av->line_root[0];
+  if (n == NULL || !n->dirty)
+    return NULL;
+  struct line_node *parent = NULL;
+  for (;;)
+    {
+      line_check (n, parent);
+      parent = n;
+      if (n->child[1] != NULL && n->child[1]->dirty)
+	n = n->child[1];
+      else if (line_node_dirty (n))
+	{
+	  /* What is released is in use otherwise.  */
+	  if (n->released > (uintptr_t) n + chunksize (&n->chunk))
+	    malloc_printerr ("corrupted tree of free chunks");
+	  return n;
+	}
+      else
+	n = n->child[0];
+    }
+}
+
+/* Return the lowest chunk of the tree T, or NULL.  */
+static struct line_node *
+line_lowest (struct line_node *t)
+{
+  while (t != NULL && t->child[0] != NULL)
+    t = t->child[0];
+  return t;
+}
+
+/* Return the chunk after N by address, or the lowest one if N is NULL.  */
+static struct line_node *
+line_successor (mstate av, struct line_node *n)
+{
+  if (n == NULL)
+    return line_lowest (av->line_root[av->line_root[0] == NULL]);
+  if (n->child[1] != NULL)
+    return line_lowest (n->child[1]);
+  while (n->parent != NULL && n->parent->child[1] == n)
+    n = n->parent;
+  if (n->parent != NULL)
+    return n->parent;
+  return n == av->line_root[0] ? line_lowest (av->line_root[1]) : NULL;
+}
+
+static bool trim_clock (uint64_t *now);
+static bool trim_now (uint64_t *now);
+static void line_use_cut (mstate av, mchunkptr p);
+static bool line_can_trim_top (mstate av);
+static bool line_trim_top (mstate av, INTERNAL_SIZE_T resident,
+			   INTERNAL_SIZE_T keep, uintptr_t floor);
+
+/* Return the free chunk of TRIM_MIN_SIZE bytes or more that is in no tree,
+   or NULL.  There is at most one, which line_take has left in the unsorted
+   bin, and it is the oldest there.  */
+static mchunkptr
+line_outside (mstate av)
+{
+  mchunkptr p = last (unsorted_chunks (av));
+  return (p != unsorted_chunks (av) && chunksize (p) >= TRIM_MIN_SIZE
+	  ? p : NULL);
+}
+
+/* Bytes released in free chunks.  */
+static INTERNAL_SIZE_T
+line_absent (mstate av)
+{
+  INTERNAL_SIZE_T bytes = av->line_released;
+  mchunkptr p = line_outside (av);
+  if (p != NULL)
+    {
+      uintptr_t end = (uintptr_t) p + chunksize (p);
+      bytes += end - MIN (MAX (av->line_rest, (uintptr_t) p), end);
+    }
+  return bytes;
+}
+
+/* Bytes outside the top chunk that are not released.  */
+static INTERNAL_SIZE_T
+line_resident (mstate av)
+{
+  return av->system_mem - chunksize (av->top) - line_absent (av);
+}
+
+/* The time in ms for which uses are remembered.  Memory needed again
+   within it was released too early.
+   TO LEARN: an estimate, not measured.  A program whose use goes up less
+   often than this has to get the memory back each time until line_gaps has
+   learned when.  The same on all machines, since it depends on the program.
+   From: line_gaps, the times after which memory was needed again.  */
+#define LINE_INTERVAL 60000
+
+/* What is released or taken back at once, and differences that do not matter.
+   TO LEARN: the size of a huge page if pages have 4 KiB, so that no huge page
+   is split.  With pages of 16 or 64 KiB, huge pages have 32 or 512 MiB, and
+   this is only a small step.  From: line_costs, how much can be released in
+   the time that a free may take.  */
+#define LINE_STEP (2UL << 20)
+
+/* The part of N from LO on that the next step releases starts here.  */
+static uintptr_t
+line_step (uintptr_t lo, uintptr_t hi)
+{
+  return hi - lo > LINE_STEP ? ALIGN_DOWN (hi - 1, LINE_STEP) : lo;
+}
+
+/* Pages of N before HI are to be released.  A huge page that was used before HI
+   can have brought back memory after it.  Return where to stop.  */
+static uintptr_t
+line_huge_end (struct line_node *n, uintptr_t hi)
+{
+  INTERNAL_SIZE_T size = chunksize (&n->chunk);
+  /* What is after the chunk is in use.  */
+  if (__glibc_unlikely (size != prev_size (chunk_at_offset (&n->chunk, size))))
+    malloc_printerr ("corrupted size vs. prev_size");
+  return MIN (ALIGN_UP (hi, LINE_STEP),
+	      ALIGN_DOWN ((uintptr_t) n + size, GLRO (dl_pagesize)));
+}
+
+/* What a release costs is the CPU time of this thread.  On a busy machine, much
+   more time can pass while the thread does not run.  In ns.  */
+struct line_time
+{
+  uint64_t passed, cpu;
+};
+
+static uint64_t
+line_cpu (void)
+{
+  struct timespec ts;
+  int err = errno;
+  if (__clock_gettime (CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+    return (uint64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+  __set_errno (err);
+  return 0;
+}
+
+/* Return true if AV can spend time again, and store when it begins.  */
+static bool
+line_begin (mstate av, struct line_time *begin)
+{
+  if (!trim_clock (&begin->passed) || begin->passed < av->line_next)
+    return false;
+  begin->cpu = line_cpu ();
+  return true;
+}
+
+/* AV has spent time since BEGIN: wait until it is within the budget again, but
+   not longer than uses are remembered.  Return the time, or 0 if it is not
+   known.  */
+static uint64_t
+line_pay (mstate av, const struct line_time *begin)
+{
+  struct line_time end = { .cpu = line_cpu () };
+  if (!trim_clock (&end.passed))
+    return 0;
+  uint64_t spent = end.passed - begin->passed;
+  /* Where the CPU time is only counted in large steps, it can be 0, or more
+     than what has passed.  */
+  if (end.cpu > begin->cpu)
+    spent = MIN (spent, end.cpu - begin->cpu);
+  /* The arena was locked for all of the time.  */
+  uint64_t wait = (end.passed - begin->passed) * 1000 / mp_.trim_overhead;
+  av->line_next = end.passed + MIN (wait, (uint64_t) LINE_INTERVAL * 1000000);
+  return spent;
+}
+
+/* Measure what it costs to release memory and to get it back, with the
+   chunk that would be released first, or the top chunk if there is none.
+   Return false if it is too early for that or not possible.  */
+static bool
+line_measure (mstate av)
+{
+  const size_t ps = GLRO (dl_pagesize);
+  struct line_node *n = line_find_dirty (av);
+  struct line_time begin;
+  uintptr_t lo, hi;
+  if (n != NULL)
+    {
+      lo = line_first_page (n);
+      hi = ALIGN_DOWN (n->released, ps);
+    }
+  else if (line_can_trim_top (av))
+    {
+      /* As much as TOP_PAD stays and might never have been used.  */
+      lo = ALIGN_UP ((uintptr_t) av->top + MINSIZE
+		     + MIN (mp_.top_pad, chunksize (av->top)), ps);
+      hi = ALIGN_DOWN ((uintptr_t) av->top + chunksize (av->top), ps);
+    }
+  else
+    return false;
+  if (lo >= hi || !line_begin (av, &begin))
+    return false;
+  lo = line_step (lo, hi);
+  heap_release (av, lo, hi);
+  for (uintptr_t page = lo; page < hi; page += ps)
+    *(volatile char *) page = 0;
+  uint64_t spent = line_pay (av, &begin);
+  if (spent == 0)
+    return false;
+  av->line_costs[av->line_cost_count++ % 3] = spent * 1024 / ((hi - lo) / ps);
+  return true;
+}
+
+/* The median of the last measurements: a single one can include an interrupt,
+   or time in which this thread did not run if the CPU time is not known.  */
+static uint64_t
+line_cost (mstate av)
+{
+  uint64_t a = av->line_costs[0], b = av->line_costs[1], c = av->line_costs[2];
+  return MAX (MIN (a, b), MIN (MAX (a, b), c));
+}
+
+/* Return true if memory idle for IDLE ms can be released, now that USED
+   bytes are in use.  All memory beyond that could be released and needed
+   again at once: the time that takes has to be within the budget for the
+   time the memory has been idle.  What the top chunk has lost counts as long
+   as its use is remembered.  */
+static bool
+line_waited (mstate av, INTERNAL_SIZE_T used, uint64_t idle)
+{
+  INTERNAL_SIZE_T resident = line_resident (av);
+  if (line_can_trim_top (av))
+    resident += chunksize (av->top);
+  uint64_t bytes = line_absent (av);
+  if (resident > used)
+    bytes += resident - used;
+  bytes = MAX (bytes, av->line_uses[0].used - used) + LINE_STEP;
+  double cost = ((double) (bytes / GLRO (dl_pagesize)) * line_cost (av)
+		 / 1024);
+  return idle * 1e6 * mp_.trim_overhead >= cost * 1000;
+}
+
+/* Return true if it is about time for the memory in use before to be needed
+   again, judging by the last times that happened.  Getting it back within
+   the budget takes a while, so that this starts early.  It is not kept for
+   longer than after a use.  */
+static bool
+line_expected (mstate av, uint64_t now)
+{
+  unsigned int count = MIN (av->line_gap_count, 3);
+  if (count == 0 || av->line_cost_count < 3
+      || av->line_back <= 2 * av->line_low)
+    return false;
+  uint64_t least = av->line_gaps[0], most = least;
+  for (unsigned int i = 1; i < count; i++)
+    {
+      least = MIN (least, av->line_gaps[i]);
+      most = MAX (most, av->line_gaps[i]);
+    }
+  double lead = ((double) ((av->line_back - av->line_low)
+			   / GLRO (dl_pagesize))
+		 * line_cost (av) / 1024 * 1000 / mp_.trim_overhead / 1e6);
+  double idle = now - av->line_back_time;
+  return (idle + lead >= least
+	  && idle <= MIN (most + lead, least + LINE_INTERVAL));
+}
+
+/* Return the lowest chunk that ends after ADDRESS, or NULL.  Chunks grow
+   down when memory before them is freed, so that their start can move.  */
+static struct line_node *
+line_from (mstate av, uintptr_t address)
+{
+  struct line_node *found = NULL;
+  for (int i = 0; i < 2 && found == NULL; i++)
+    for (struct line_node *n = av->line_root[i]; n != NULL; )
+      if ((uintptr_t) n + chunksize (&n->chunk) > address)
+	{
+	  found = n;
+	  n = n->child[0];
+	}
+      else
+	n = n->child[1];
+  return found;
+}
+
+/* The last thread of AV ends.  Release the top chunk and the other free chunks
+   if it is worth a call: a slab that small.c keeps can be after them.  But if
+   that happened a short time ago too, the next thread will need the memory
+   again.  small_release_ended does the rest later.  */
+static void
+line_last_thread (mstate av)
+{
+  int err = errno;
+  uint64_t now, before = av->line_ended;
+  if (!trim_now (&now))
+    return;
+  av->line_ended = now;
+  if (before != 0 && now - before < LINE_INTERVAL)
+    return;
+  trim_top (av);
+  mchunkptr p = line_outside (av);
+  if (p != NULL)
+    {
+      line_use_cut (av, p);
+      unlink_chunk (av, p);
+      line_insert (av, p, MAX (av->line_rest, (uintptr_t) p));
+    }
+  struct line_node *n = NULL;
+  while ((n = line_successor (av, n)) != NULL)
+    {
+      if (n->released > (uintptr_t) n + chunksize (&n->chunk))
+	malloc_printerr ("corrupted tree of free chunks");
+      uintptr_t lo = line_first_page (n);
+      uintptr_t hi = ALIGN_DOWN (n->released, GLRO (dl_pagesize));
+      if (hi < lo + LINE_STEP)
+	continue;
+      hi = line_huge_end (n, hi);
+      heap_release (av, lo, hi);
+      av->line_released += n->released - lo;
+      n->released = lo;
+      line_pull_up (n);
+    }
+  __set_errno (err);
+}
+
+#ifndef MADV_POPULATE_WRITE
+# define MADV_POPULATE_WRITE 23
+#endif
+
+/* Get back the lowest released pages at LINE_READY or above, at most 2 MiB
+   at a time.  */
+static void
+line_prepare (mstate av)
+{
+  const size_t ps = GLRO (dl_pagesize);
+  struct line_node *n = line_from (av, av->line_ready);
+  struct line_time begin;
+  for (int i = 0; n != NULL; i++)
+    {
+      uintptr_t stop = (uintptr_t) n + chunksize (&n->chunk);
+      uintptr_t hi = ALIGN_DOWN (stop, ps);
+      uintptr_t lo = ALIGN_UP (n->released, ps);
+      if (lo < hi)
+	{
+	  if (!line_begin (av, &begin))
+	    return;
+	  if (chunksize (&n->chunk) != prev_size (next_chunk (&n->chunk)))
+	    malloc_printerr ("corrupted size vs. prev_size");
+	  if (hi - lo > LINE_STEP)
+	    stop = hi = lo + LINE_STEP;
+	  if (__madvise ((void *) lo, hi - lo, MADV_POPULATE_WRITE) != 0)
+	    {
+	      av->line_back = 0;
+	      return;
+	    }
+	  av->line_released -= stop - n->released;
+	  n->released = stop;
+	  line_pull_up (n);
+	  line_pay (av, &begin);
+	  return;
+	}
+      if (i == LINE_USES)
+	return;
+      av->line_ready = stop;
+      n = line_successor (av, n);
+    }
+}
+
+static void __attribute_noinline__
+line_after_free (mstate av)
+{
+  uint64_t now;
+  struct line_time begin;
+  int err = errno;
+
+  /* Read the clock less often while it does not advance.  */
+  if (!trim_now (&now))
+    return;
+  av->line_skip_next = (now == av->line_clock
+			? MIN (2 * av->line_skip_next + 1, TRIM_SKIP_MAX) : 0);
+  av->line_skip = av->line_skip_next;
+  atomic_store_relaxed (&av->line_clock, now);
+
+  /* Record the use since the last call.  Less than a huge page makes no
+     difference.  */
+  INTERNAL_SIZE_T used = av->line_peak;
+  uintptr_t high = av->line_high;
+  uintptr_t top = av->line_top;
+  uint64_t high_time = now, top_time = now;
+  int count = av->line_use_count;
+  if (count > 0 && used > av->line_keep
+      && av->line_uses[0].used > av->line_keep)
+    {
+      av->line_again = MAX (av->line_again, used);
+      /* Many calls can see the same mistake.  */
+      if (now >= av->line_trust)
+	{
+	  /* TO LEARN: the factor 2 is an estimate.  How long it is kept is
+	     learned with it: longer after each mistake.  */
+	  av->line_doubt = MAX (2 * av->line_doubt, LINE_INTERVAL);
+	  av->line_trust = now + av->line_doubt;
+	}
+    }
+  /* The memory in use before is needed again once the use is closer to that
+     than to what was kept, in proportion.  If it is ready, it counts as
+     used, so that it stays.  Small changes of the use teach nothing.
+     TO LEARN: that is less than a factor of 2, here and in line_expected.  An
+     estimate, and the same on all machines, since it depends on the program.
+     From: whether the memory was needed again at the time expected.  */
+  if (av->line_back != 0
+      && ((double) used * used
+	  > (double) av->line_back * MAX (av->line_low, LINE_STEP)))
+    {
+      if (av->line_back > 2 * av->line_low)
+	av->line_gaps[av->line_gap_count++ % 3] = now - av->line_back_time;
+      if (av->line_keep >= av->line_back)
+	used = MAX (used, av->line_back);
+      av->line_back = 0;
+    }
+  while (count > 0 && av->line_uses[count - 1].used < used + LINE_STEP)
+    {
+      count--;
+      used = MAX (used, av->line_uses[count].used);
+      /* Without the times, a use that stays the same would never forget
+	 them.  */
+      if (av->line_uses[count].high > high
+	  && now - av->line_uses[count].high_time < LINE_INTERVAL)
+	{
+	  high = av->line_uses[count].high;
+	  high_time = av->line_uses[count].high_time;
+	}
+      if (av->line_uses[count].top > top
+	  && now - av->line_uses[count].top_time < LINE_INTERVAL)
+	{
+	  top = av->line_uses[count].top;
+	  top_time = av->line_uses[count].top_time;
+	}
+    }
+  if (count == LINE_USES)
+    {
+      /* Join the two closest: the larger use at the later time.  */
+      int i = 1;
+      for (int j = 2; j < count; j++)
+	if (av->line_uses[j - 1].used - av->line_uses[j].used
+	    < av->line_uses[i - 1].used - av->line_uses[i].used)
+	  i = j;
+      av->line_uses[i].used = av->line_uses[i - 1].used;
+      if (av->line_uses[i - 1].high > av->line_uses[i].high)
+	{
+	  av->line_uses[i].high = av->line_uses[i - 1].high;
+	  av->line_uses[i].high_time = av->line_uses[i - 1].high_time;
+	}
+      if (av->line_uses[i - 1].top > av->line_uses[i].top)
+	{
+	  av->line_uses[i].top = av->line_uses[i - 1].top;
+	  av->line_uses[i].top_time = av->line_uses[i - 1].top_time;
+	}
+      count--;
+      memmove (av->line_uses + i - 1, av->line_uses + i,
+	       (count - i + 1) * sizeof av->line_uses[0]);
+    }
+  av->line_uses[count].used = used;
+  av->line_uses[count].high = high;
+  av->line_uses[count].high_time = high_time;
+  av->line_uses[count].top = top;
+  av->line_uses[count].top_time = top_time;
+  av->line_uses[count].time = now;
+  av->line_use_count = ++count;
+  av->line_peak = 0;
+  av->line_high = 0;
+  av->line_top = 0;
+
+  bool expected = line_expected (av, now);
+
+  /* Skip the largest uses that were long enough ago, but keep what was
+     needed again before, and what is beyond all uses known to end for
+     long.  Measure again before keeping less, but at first only if there is
+     something to release: less cannot be kept before a use was long ago.  */
+  int old;
+  INTERNAL_SIZE_T keep;
+  bool measured = false;
+  used = av->line_uses[count - 1].used;
+  for (;;)
+    {
+      old = 0;
+      if (av->line_cost_count >= 3)
+	while (old + 1 < count
+	       && line_waited (av, used, now - av->line_uses[old].time))
+	  old++;
+      keep = MAX (av->line_uses[old].used,
+		  MIN (av->line_again, av->line_uses[0].used));
+      if (av->line_uses[0].used > av->line_idle)
+	keep = MIN (keep + av->line_uses[0].used - av->line_idle,
+		    av->line_uses[0].used);
+      if (expected)
+	keep = MAX (keep, av->line_back);
+      if (measured || (av->line_cost_count >= 3
+		       ? keep >= av->line_keep : count == 1)
+	  || (av->line_idle == 0
+	      && now - av->line_uses[0].time < LINE_INTERVAL
+	      && (line_resident (av) + chunksize (av->top)
+		  < keep + LINE_STEP)))
+	break;
+      measured = line_measure (av);
+      if (!measured)
+	break;
+    }
+  if (!measured && keep < av->line_keep)
+    {
+      old = 0;
+      keep = av->line_keep;
+    }
+  if (keep < av->line_keep && av->line_back == 0)
+    {
+      av->line_back = av->line_keep;
+      av->line_back_time = av->line_uses[0].time;
+      av->line_low = keep;
+    }
+  av->line_low = MIN (av->line_low, keep);
+  if (!expected)
+    av->line_ready = 0;
+  av->line_keep = keep;
+
+  high = top = 0;
+  for (int i = 0; i < count; i++)
+    {
+      if (i >= old)
+	high = MAX (high, av->line_uses[i].high);
+      /* KEEP can be for a use that was skipped, and as above less than a
+	 huge page makes no difference.  */
+      if (av->line_uses[i].used < keep + LINE_STEP)
+	top = MAX (top, av->line_uses[i].top);
+    }
+  high = ALIGN_UP (high, LINE_STEP);
+  if (high < av->line)
+    line_set (av, high);
+
+  /* Forget them later.  */
+  int forget = 0;
+  while (forget < old
+	 && now - av->line_uses[forget].time >= LINE_INTERVAL)
+    forget++;
+  if (forget > 0)
+    {
+      av->line_idle = MAX (av->line_idle, av->line_uses[0].used);
+      if (av->line_back == 0)
+	{
+	  av->line_back = av->line_low = keep;
+	  av->line_back_time = av->line_uses[0].time;
+	}
+      count -= forget;
+      memmove (av->line_uses, av->line_uses + forget,
+	       count * sizeof av->line_uses[0]);
+      av->line_use_count = count;
+      if (now >= av->line_trust)
+	av->line_again = MIN (av->line_again, av->line_uses[0].used);
+    }
+
+  /* Release what is beyond that, the end of the top chunk first.  */
+  INTERNAL_SIZE_T resident = line_resident (av);
+  bool trimmed = line_trim_top (av, resident, keep, top);
+  struct line_node *n = trimmed ? NULL : line_find_dirty (av);
+  if (n != NULL && resident > keep)
+    {
+      uintptr_t lo = MAX (line_first_page (n), av->line);
+      uintptr_t hi = ALIGN_DOWN (n->released, GLRO (dl_pagesize));
+      if (hi > lo)
+	lo = line_step (lo, hi);
+      if (hi > lo && hi - lo <= resident - keep
+	  && line_begin (av, &begin))
+	{
+	  hi = line_huge_end (n, hi);
+	  heap_release (av, lo, hi);
+	  av->line_released += n->released - lo;
+	  n->released = lo;
+	  line_pull_up (n);
+	  line_pay (av, &begin);
+	}
+    }
+  else if (!trimmed && expected && av->line_released != 0
+	   && resident + chunksize (av->top) < keep)
+    line_prepare (av);
+  __set_errno (err);
 }
 
 /* Store the time of CLOCK_MONOTONIC in *NOW, in nanoseconds.  Return
@@ -2854,6 +3901,44 @@ trim_release_pages (mstate av, uint64_t left)
   return MAX (1U, MIN (limit, left / cost));
 }
 
+/* Use the slower of the long-term estimate and the recent estimate
+   including its error when deciding whether to combine steps.  */
+static inline uint32_t
+trim_join_cost (mstate av)
+{
+  return MAX (av->trim_release_guard,
+	      av->trim_release_cost + av->trim_release_error);
+}
+
+/* PAGES is an ordinary step.  Only the previous timed call on this
+   same stretch of free pages can justify adding to it.  Price that
+   work again at the current cost.  A cheap call on untouched pages
+   adds little while populated pages are expensive.  A combined call
+   can exceed the fault-based limit on one step, so cap the addition
+   at a fresh ordinary step even if the last call was enlarged.
+   ROOM covers the entire proposed call.  A positive PREVIOUS means
+   trim_learn_release has already measured a nonzero cost.  */
+static inline uint32_t
+trim_join_pages (mstate av, uint32_t pages, uint64_t previous, uint64_t room)
+{
+  uint32_t cost = trim_join_cost (av);
+  uint64_t ordinary = (uint64_t) pages * cost;
+  if (room <= ordinary)
+    return pages;
+  uint64_t extra = MIN (previous, room - ordinary);
+  return pages + MIN (pages, extra / cost);
+}
+
+/* P leaves its bin.  If the next attempt was to go on from it, let it go
+   on from the chunk after it.  Only large bins need this: they lose
+   chunks in unlink_chunk alone.  */
+static inline void
+trim_note_unlink (mstate av, mchunkptr p)
+{
+  if (__glibc_unlikely (av->trim_next_chunk == p))
+    av->trim_next_chunk = p->bk;
+}
+
 /* The bins that can hold chunks of TRIM_MIN_SIZE bytes or more are the
    unsorted bin and the large bins from FIRST on.  Return the bin that
    comes after bin I in this order, going back to the unsorted bin after
@@ -3483,9 +4568,16 @@ trim_release_idle (mstate av)
     }
   bool continuing = av->trim_scan_left != 0;
   uint64_t step = slice != 0 ? MIN (slice, scan) : scan;
-  /* When there is room for more work, run more steps in this
-     scan without increasing the size of an individual call.  */
+  /* When there is room for more work, allow more steps in this scan.
+     Combining adjacent steps below never increases this target.  */
   uint64_t target = MAX (step, MIN (av->trim_spare, scan));
+  /* Frees close together can share a scan.  Once another scan is
+     due and fully funded, avoid a separate trip through the bins for
+     just the tail of the old allowance.  Nothing has been charged
+     for the unused time, so take the new allowance from credit.  */
+  if (continuing && av->trim_backlog && elapsed >= MAX (interval, 1)
+      && av->trim_scan_left < target && (uint64_t) av->trim_credit >= target)
+    continuing = false;
   if (!continuing && av->trim_backlog && (uint64_t) av->trim_credit < target)
     return;
   av->trim_spare = 0;
@@ -3507,21 +4599,26 @@ trim_release_idle (mstate av)
   const size_t ps = GLRO (dl_pagesize);
 
   /* Look at the bins that can hold chunks of TRIM_MIN_SIZE bytes or
-     more, going on from where the last attempt stopped.  If the
-     allowance runs out before the end of a bin, the next attempt looks
-     at the same bin again, from its other end, and the one after that
-     at the next bin.  A chunk in the middle of a bin whose ends both
-     take longer to scan than the allowance may have to wait until the
-     bin changes.  */
+     more, going on from where the last attempt stopped.  In a large bin
+     that is the chunk at which the allowance ran out: passing thousands
+     of released chunks again in every attempt can take longer than
+     releasing the others, and the arena then waits until it has earned
+     that time.  If the allowance runs out in the unsorted bin, the next
+     attempt looks at it again from its other end, and the one after that
+     at the next bin.  Look once more at a bin that was not looked at from
+     its end.  */
   const int first = largebin_index (TRIM_MIN_SIZE);
-  for (int n = NBINS - first + 1; n > 0 && spent < allowance; n--)
+  for (int n = NBINS - first + 1 + (av->trim_next_chunk != NULL);
+       n > 0 && spent < allowance; n--)
     {
       mbinptr bin = bin_at (av, av->trim_next_bin);
       bool front = av->trim_from_front;
-      mchunkptr p;
+      mchunkptr p = av->trim_next_chunk;
+      av->trim_next_chunk = NULL;
+      if (p == NULL)
+	p = front ? bin->fd : bin->bk;
 
-      for (p = front ? bin->fd : bin->bk;
-	   p != bin && spent < allowance;
+      for (; p != bin && spent < allowance;
 	   p = front ? p->fd : p->bk)
 	{
 	  if (++looked % TRIM_CLOCK_CHUNKS == 0)
@@ -3572,6 +4669,8 @@ trim_release_idle (mstate av)
 
 	  /* Take pages from the high end.  Recompute the next step
 	     after every call, including the first one on a new arena.  */
+	  uint64_t previous = 0;
+	  bool failed = false;
 	  while (pos > lo && spent < allowance)
 	    {
 	      uint64_t left = allowance - spent;
@@ -3599,10 +4698,14 @@ trim_release_idle (mstate av)
 		  allowance = batch = spent;
 		  break;
 		}
+	      uint32_t single = pages;
+	      if (previous != 0 && pages < remaining && spent < target)
+		pages = trim_join_pages (av, pages, previous,
+					 MIN (target, allowance) - spent);
 	      pages = MIN (pages, remaining);
 	      uintptr_t page = pos - (size_t) pages * ps;
 	      uint64_t before = spent;
-	      int ok = release_free_pages (p, pos - (uintptr_t) p,
+	      int ok = release_free_pages (av, p, pos - (uintptr_t) p,
 					   page - (uintptr_t) p, ps);
 	      /* A locked page can reject the same high range on every
 		 scan.  Let the next scan try below it.  Keep the cursor
@@ -3611,7 +4714,11 @@ trim_release_idle (mstate av)
 	      bool timed = trim_update_spent (start, allowance, &spent);
 	      if (ok <= 0)
 		{
-		  if (blocked && !early && (page > lo || retry))
+		  failed = true;
+		  /* If an enlarged range failed, leave it for an ordinary
+		     step on the next scan before skipping any of it.  */
+		  if (blocked && pages <= single && !early
+		      && (page > lo || retry))
 		    {
 		      retry = true;
 		      pos = page;
@@ -3623,11 +4730,23 @@ trim_release_idle (mstate av)
 		break;
 	      uint64_t elapsed_ns = spent - before;
 	      madvise_time += elapsed_ns;
+	      /* A stretch of untouched pages can make even the high
+		 estimate cheap.  If a call breaks that prediction, it
+		 may have crossed into populated pages.  Yield before
+		 pricing the next call from that mixed observation.  */
+	      bool change = false;
+	      if (pos > lo && spent < allowance && !early && !retry)
+		{
+		  uint32_t cost = av->trim_release_cost + av->trim_release_error;
+		  bool missed = elapsed_ns > (uint64_t) pages * cost;
+		  change = missed && cost < av->trim_release_guard;
+		  previous = missed ? 0 : elapsed_ns;
+		}
 	      trim_learn_release (av, pages, elapsed_ns);
 
 	      /* Yield only if the search itself was cheap enough to
 		 make progress on the next free.  */
-	      if (madvise_time >= target
+	      if ((madvise_time >= target || change)
 		  && madvise_time > spent - madvise_time)
 		allowance = MIN (allowance, spent);
 	      if (pos > lo && spent < allowance)
@@ -3651,6 +4770,9 @@ trim_release_idle (mstate av)
 	  if (pos > lo && spent >= allowance)
 	    {
 	      unfinished = pos < initial && !retry;
+	      /* Do not let a chunk that fails hold up the others.  */
+	      if (failed)
+		p = front ? p->fd : p->bk;
 	      break;
 	    }
 	}
@@ -3658,11 +4780,17 @@ trim_release_idle (mstate av)
       trim_update_spent (start, allowance, &spent);
 
       /* If the allowance ran out before the end of the bin, start with
-	 the same bin next time, from its other end, and after both ends
-	 with the next bin, so that one long bin does not keep the others
-	 from being looked at.  */
+	 the same bin next time.  The unsorted bin loses chunks without
+	 trim_note_unlink, so start from its other end, and after both ends
+	 with the next bin, so that it does not keep the others from being
+	 looked at.  */
       if (p != bin)
 	{
+	  if (av->trim_next_bin != 1)
+	    {
+	      av->trim_next_chunk = p;
+	      break;
+	    }
 	  av->trim_from_front = !front;
 	  if (front)
 	    av->trim_next_bin = trim_next_bin (av->trim_next_bin, first);
@@ -3685,8 +4813,9 @@ trim_release_idle (mstate av)
       if (trim_now (&done) && done > now)
         av->trim_last_release = done;
     }
-  /* No chunk pointers survive the unlock.  Resume at the bin
-     selected above, subject to the credit check on the next free.  */
+  /* Resume at the bin and the chunk selected above, subject to the
+     credit check on the next free.  trim_note_unlink keeps the chunk
+     valid after the unlock.  */
   if (allowance < batch && spent < batch
       && batch - spent >= av->trim_release_cost)
     av->trim_scan_left = batch - spent;
@@ -3996,6 +5125,37 @@ do_check_malloc_state (mstate av)
         }
     }
 
+  /* the trees of free chunks */
+  size_t count = 0, released = 0;
+  total = 0;
+  for (i = 0; i < 2; i++)
+    if (av->line_root[i] != NULL)
+      assert (av->line_root[i]->parent == NULL);
+  for (struct line_node *n = line_successor (av, NULL), *m; n != NULL; n = m)
+    {
+      m = line_successor (av, n);
+      assert (m == NULL || m > n);
+      assert (line_has (&n->chunk));
+      do_check_free_chunk (av, &n->chunk);
+      size = chunksize (&n->chunk);
+      assert (size >= TRIM_MIN_SIZE);
+      assert (n->released <= (uintptr_t) n + size);
+      for (i = 0; i < 2; i++)
+        if (n->child[i] != NULL)
+          {
+            assert (n->child[i]->parent == n);
+            assert (n->child[i]->key <= n->key);
+          }
+      assert (!line_pull (n));
+      assert (n->released >= (uintptr_t) n);
+      released += (uintptr_t) n + size - n->released;
+      total += size;
+      count++;
+    }
+  assert (total == av->line_free);
+  assert (released == av->line_released);
+  assert (count == av->line_count);
+
   /* top chunk is OK */
   check_chunk (av, av->top);
 }
@@ -4010,6 +5170,43 @@ do_check_malloc_state (mstate av)
 
 /* ----------- Routines dealing with system allocation -------------- */
 
+/* The size of the mapping for a block that needs SIZE bytes of whole pages: a
+   block that would use most of its last huge page gets all of it, since the
+   system uses a huge page only if all of it is mapped.
+   TO LEARN: the size of a huge page is computed, see heap_huge_page.  The half
+   is not an estimate: more than half is most of it.  From: how much of its
+   large blocks the program writes, which only the system knows.  */
+static size_t
+mmap_round (size_t size)
+{
+  size_t huge = heap_huge_page ();
+  return size > huge && size % huge > huge / 2 ? ALIGN_UP (size, huge) : size;
+}
+
+/* Map SIZE bytes, at least a huge page, from the boundary of a huge page on.
+   Otherwise the system would use small pages for the start and the end of each
+   block, as far as they are parts of huge pages.  */
+static char *
+mmap_huge (size_t size, size_t pagesize)
+{
+  int err = errno;
+  size_t huge = heap_huge_page (), extra = huge - pagesize;
+  char *mm = (char *) MMAP (NULL, size + extra,
+			    extra_mmap_prot | PROT_READ | PROT_WRITE, 0);
+  if (mm != MAP_FAILED)
+    {
+      size_t before = -(uintptr_t) mm % huge;
+      if (before != 0)
+	__munmap (mm, before);
+      if (before != extra)
+	__munmap (mm + before + size, extra - before);
+      mm += before;
+    }
+  /* There can still be room for the block alone.  */
+  __set_errno (err);
+  return mm;
+}
+
 /* Allocate a mmap chunk - used for large block sizes or as a fallback.
    Round up size to nearest page.  Add padding if MALLOC_ALIGNMENT is
    larger than CHUNK_HDR_SZ.  Add CHUNK_HDR_SZ at the end so that mmap
@@ -4021,9 +5218,15 @@ sysmalloc_mmap (INTERNAL_SIZE_T nb, size_t pagesize, int extra_flags)
   size_t padding = MALLOC_ALIGNMENT - CHUNK_HDR_SZ;
   size_t size = ALIGN_UP (nb + padding + CHUNK_HDR_SZ, pagesize);
 
-  char *mm = (char *) MMAP (NULL, size,
-			    extra_mmap_prot | PROT_READ | PROT_WRITE,
-			    extra_flags);
+  char *mm = MAP_FAILED;
+  if (extra_flags == 0 && size >= heap_huge_page ())
+    {
+      size = mmap_round (size);
+      mm = mmap_huge (size, pagesize);
+    }
+  if (mm == MAP_FAILED)
+    mm = (char *) MMAP (NULL, size, extra_mmap_prot | PROT_READ | PROT_WRITE,
+			extra_flags);
   if (mm == MAP_FAILED)
     return mm;
   if (extra_flags == 0)
@@ -4098,7 +5301,7 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
 
 
   size_t pagesize = GLRO (dl_pagesize);
-  bool tried_mmap = false;
+  bool tried_mmap = av != NULL && av->no_mmap;
 
 
   /*
@@ -4110,7 +5313,7 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
 
   if (av == NULL
       || ((unsigned long) (nb) >= (unsigned long) (mp_.mmap_threshold)
-	  && (mp_.n_mmaps < mp_.n_mmaps_max)))
+	  && (mp_.n_mmaps < mp_.n_mmaps_max) && !tried_mmap))
     {
       char *mm;
       if (mp_.hp_pagesize > 0 && nb >= mp_.hp_pagesize)
@@ -4168,9 +5371,14 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
           set_head (old_top, (((char *) old_heap + old_heap->size) - (char *) old_top)
                     | PREV_INUSE);
         }
-      else if ((heap = new_heap (nb + (MINSIZE + sizeof (*heap)), mp_.top_pad)))
+      else if ((heap = new_heap (nb + (MINSIZE + sizeof (*heap)), mp_.top_pad,
+				 heap_used (av, old_heap))))
         {
-          /* Use a newly allocated heap.  */
+          /* Use a newly allocated heap.  The old one does not need the rest of
+	     its last huge page.  */
+          int err = errno;
+          shrink_heap (old_heap, 0);
+          __set_errno (err);
           heap->ar_ptr = av;
           heap->prev = old_heap;
           av->system_mem += heap->size;
@@ -4196,6 +5404,8 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
               uintptr_t trim_end = av->trim_top_end;
               uint64_t trim_freed = av->trim_top_freed;
               av->trim_probed = NULL;
+              /* The new top chunk is for this request: do not trim it.  */
+              av->line_skip = MAX (av->line_skip, 2);
               _int_free_merge_chunk (av, old_top, chunksize (old_top));
               if (__glibc_unlikely (trim_enabled ()))
                 trim_note_old_top (av, old_top, trim_start, trim_end,
@@ -4474,6 +5684,7 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
                           uintptr_t trim_end = av->trim_top_end;
                           uint64_t trim_freed = av->trim_top_freed;
                           av->trim_probed = NULL;
+                          av->line_skip = MAX (av->line_skip, 2);
                           _int_free_merge_chunk (av, old_top, chunksize (old_top));
                           if (__glibc_unlikely (trim_enabled ()))
                             trim_note_old_top (av, old_top, trim_start,
@@ -4496,6 +5707,7 @@ sysmalloc (INTERNAL_SIZE_T nb, mstate av)
   /* check that one of the above allocation paths succeeded */
   if ((unsigned long) (size) >= (unsigned long) (nb + MINSIZE))
     {
+      av->line_top = MAX (av->line_top, (uintptr_t) p + nb);
       if (__glibc_unlikely (trim_enabled ()))
         {
           trim_clamp_top (av);
@@ -4627,7 +5839,6 @@ mremap_chunk (mchunkptr p, size_t new_size)
   bool is_hp = mmap_is_hp (p);
   size_t pagesize = is_hp ? mp_.hp_pagesize : GLRO (dl_pagesize);
   INTERNAL_SIZE_T offset = mmap_base_offset (p);
-  INTERNAL_SIZE_T size = chunksize (p);
   char *cp;
 
   assert (chunk_is_mmapped (p));
@@ -4641,6 +5852,8 @@ mremap_chunk (mchunkptr p, size_t new_size)
 
   /* Note the extra CHUNK_HDR_SZ overhead as in mmap_chunk(). */
   new_size = ALIGN_UP (new_size + offset + CHUNK_HDR_SZ, pagesize);
+  if (!is_hp)
+    new_size = mmap_round (new_size);
 
   /* No need to remap if the number of pages does not change.  */
   if (total_size == new_size)
@@ -4660,8 +5873,8 @@ mremap_chunk (mchunkptr p, size_t new_size)
   p = mmap_set_chunk ((uintptr_t) cp, new_size, offset, is_hp);
 
   INTERNAL_SIZE_T new;
-  new = atomic_fetch_add_relaxed (&mp_.mmapped_mem, new_size - size - offset)
-        + new_size - size - offset;
+  new = atomic_fetch_add_relaxed (&mp_.mmapped_mem, new_size - total_size)
+        + new_size - total_size;
   atomic_max (&mp_.max_mmapped_mem, new);
   return p;
 }
@@ -5097,7 +6310,9 @@ libc_hidden_def (__libc_malloc)
 static void __attribute_noinline__
 tcache_free_init (void *mem)
 {
+  int err = errno;
   tcache_init (NULL);
+  __set_errno (err);
   __libc_free (mem);
 }
 
@@ -5225,7 +6440,7 @@ __libc_realloc (void *oldmem, size_t bytes)
       if (newmem == NULL)
         return NULL;              /* propagate failure */
 
-      memcpy (newmem, oldmem, oldsize - CHUNK_HDR_SZ);
+      memcpy (newmem, oldmem, usable);
       munmap_chunk (oldp);
       return newmem;
     }
@@ -5422,8 +6637,8 @@ __libc_calloc2 (size_t sz)
       if (av != &main_arena)
 	{
 	  heap_info *heap = heap_for_ptr (oldtop);
-	  if (oldtopsize < (char *) heap + heap->mprotect_size - (char *) oldtop)
-	    oldtopsize = (char *) heap + heap->mprotect_size - (char *) oldtop;
+	  if (oldtopsize < (char *) heap + heap->used_size - (char *) oldtop)
+	    oldtopsize = (char *) heap + heap->used_size - (char *) oldtop;
 	}
 #endif
     }
@@ -5518,6 +6733,97 @@ __libc_calloc (size_t n, size_t elem_size)
 /*
    ------------------------------ malloc ------------------------------
  */
+
+/* Memory of the trees of AV up to END is used now.  */
+static void
+line_use (mstate av, uintptr_t end)
+{
+  av->line_high = MAX (av->line_high, end);
+  if (end > av->line)
+    line_set (av, ALIGN_UP (end, LINE_STEP));
+}
+
+/* Record the use of the small chunks that were taken from the start of P,
+   the free chunk that line_outside returns, since the last time.  */
+static void
+line_use_cut (mstate av, mchunkptr p)
+{
+  if ((uintptr_t) p != av->line_cut)
+    {
+      av->line_cut = (uintptr_t) p;
+      line_use (av, av->line_cut);
+    }
+}
+
+/* Return a chunk of NB bytes from the start of N, a chunk in the trees of AV
+   that has as many.  */
+static mchunkptr __attribute_noinline__
+line_take (mstate av, struct line_node *n, INTERNAL_SIZE_T nb)
+{
+  mchunkptr victim = &n->chunk;
+  INTERNAL_SIZE_T size = chunksize (victim);
+  INTERNAL_SIZE_T rest_size = size - nb;
+
+  if (__glibc_unlikely (size != prev_size (chunk_at_offset (victim, size))))
+    malloc_printerr ("corrupted size vs. prev_size");
+  line_use (av, (uintptr_t) victim + nb);
+  if (rest_size < MINSIZE)
+    {
+      unlink_chunk (av, victim);
+      set_inuse_bit_at_offset (victim, size);
+      if (av != &main_arena)
+	set_non_main_arena (victim);
+      check_malloced_chunk (av, victim, nb);
+      return victim;
+    }
+
+  mchunkptr rest = chunk_at_offset (victim, nb);
+  /* Small requests continue with the rest, as with one from a bin.  */
+  bool move = rest_size >= TRIM_MIN_SIZE && !in_smallbin_range (nb);
+  if (!move)
+    {
+      /* The rest is what line_outside returns.  If it is smaller, there can be
+	 another such chunk, from before, when small.c takes memory.  */
+      if (rest_size >= TRIM_MIN_SIZE)
+	{
+	  av->line_rest = n->released;
+	  av->line_cut = (uintptr_t) rest;
+	}
+      unlink_chunk (av, victim);
+    }
+  set_head (victim, nb | PREV_INUSE | (av != &main_arena ? NON_MAIN_ARENA : 0));
+  set_head (rest, rest_size | PREV_INUSE);
+  set_foot (rest, rest_size);
+  if (move)
+    line_move (av, n, rest, rest_size);
+  else
+    {
+      mchunkptr bck = unsorted_chunks (av);
+      mchunkptr fwd = bck->fd;
+      if (__glibc_unlikely (fwd->bk != bck))
+	malloc_printerr ("malloc(): corrupted unsorted chunks");
+      rest->bk = bck;
+      rest->fd = fwd;
+      bck->fd = rest;
+      fwd->bk = rest;
+      if (in_smallbin_range (nb))
+	av->last_remainder = rest;
+      if (!in_smallbin_range (rest_size))
+	{
+	  rest->fd_nextsize = NULL;
+	  rest->bk_nextsize = NULL;
+	}
+    }
+  check_malloced_chunk (av, victim, nb);
+  return victim;
+}
+
+/* Return a chunk of NB bytes from the trees of AV, which have one.  */
+static mchunkptr
+line_malloc (mstate av, INTERNAL_SIZE_T nb)
+{
+  return line_take (av, line_find (av, nb), nb);
+}
 
 static void *
 _int_malloc (mstate av, size_t bytes)
@@ -5710,6 +7016,8 @@ _int_malloc (mstate av, size_t bytes)
             {
               if (__glibc_unlikely (size >= TRIM_MIN_SIZE && trim_enabled ()))
                 trim_note_alloc (av, victim, size, nb);
+              if (size >= TRIM_MIN_SIZE && line_enabled ())
+                line_use (av, (uintptr_t) victim + size);
 
               set_inuse_bit_at_offset (victim, size);
               if (av != &main_arena)
@@ -5718,6 +7026,16 @@ _int_malloc (mstate av, size_t bytes)
               void *p = chunk2mem (victim);
               alloc_perturb (p, bytes);
               return p;
+            }
+
+          if (size >= TRIM_MIN_SIZE && line_enabled ())
+            {
+              line_use_cut (av, victim);
+              line_insert (av, victim,
+			   MAX (av->line_rest, (uintptr_t) victim));
+              if (++iters >= 10000)
+                break;
+              continue;
             }
 
           /* Place chunk in bin.  Only splitting can put
@@ -5993,6 +7311,14 @@ _int_malloc (mstate av, size_t bytes)
          to put in fenceposts in sysmalloc.)
        */
 
+      if ((av->line_root[0] != NULL && av->line_root[0]->max >= nb)
+          || (av->line_root[1] != NULL && av->line_root[1]->max >= nb))
+        {
+          void *p = chunk2mem (line_malloc (av, nb));
+          alloc_perturb (p, bytes);
+          return p;
+        }
+
       victim = av->top;
       size = chunksize (victim);
 
@@ -6082,6 +7408,23 @@ _int_free_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
   }
 }
 
+/* Record the use of AV for line_after_free when FREED bytes in chunks have
+   just been freed.  */
+static void
+line_note_use (mstate av, INTERNAL_SIZE_T freed)
+{
+  INTERNAL_SIZE_T used = (av->system_mem - chunksize (av->top)
+			  - av->line_free + freed);
+  mchunkptr outside = line_outside (av);
+  if (outside != NULL)
+    {
+      used -= chunksize (outside);
+      line_use_cut (av, outside);
+    }
+  if (used > av->line_peak)
+    av->line_peak = used;
+}
+
 /* Try to merge chunk P of SIZE bytes from locked arena AV with its neighbors.
    Put the resulting chunk on the appropriate bin list.  P must not be on a
    bin list yet, and it can be in use.  */
@@ -6113,6 +7456,8 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
   free_perturb (chunk2mem(p), size - CHUNK_HDR_SZ);
 
   /* Consolidate backward.  */
+  INTERNAL_SIZE_T freed = size;
+  INTERNAL_SIZE_T old_size = 0;
   INTERNAL_SIZE_T merged_back = 0;
   if (!prev_inuse(p))
     {
@@ -6122,30 +7467,45 @@ _int_free_merge_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size)
       p = chunk_at_offset(p, -((long) prevsize));
       if (__glibc_unlikely (chunksize(p) != prevsize))
         malloc_printerr ("corrupted size vs. prev_size while consolidating");
-      unlink_chunk (av, p);
+      if (prevsize >= TRIM_MIN_SIZE && line_has (p) && line_enabled ()
+          && nextchunk != av->top)
+        old_size = prevsize;
+      else
+        {
+          if (prevsize >= TRIM_MIN_SIZE && line_enabled ()
+              && !line_has (p))
+            line_use_cut (av, p);
+          unlink_chunk (av, p);
+        }
     }
 
   /* Write the chunk header, maybe after merging with the following chunk.  */
   INTERNAL_SIZE_T before = size;
-  size = _int_free_create_chunk (av, p, size, nextchunk, nextsize);
+  size = _int_free_create_chunk (av, p, size, nextchunk, nextsize, old_size);
   bool trim = size >= TRIM_MIN_SIZE && trim_enabled ();
   if (__glibc_unlikely (trim)
       && !trim_keeps_record (av, p, size, merged_back, before))
     trim_note_freed (av, p, size, merged_back, before);
   _int_free_maybe_trim (av, size);
-  if (__glibc_unlikely (trim))
-    trim_check_release (av);
+  if (size >= TRIM_MIN_SIZE && line_enabled ())
+    {
+      line_note_use (av, freed);
+      if (--av->line_skip <= 0)
+	line_after_free (av);
+    }
 }
 
 /* Create a chunk at P of SIZE bytes, with SIZE potentially increased
    to cover the immediately following chunk NEXTCHUNK of NEXTSIZE
    bytes (if NEXTCHUNK is unused).  The chunk at P is not actually
    read and does not have to be initialized.  After creation, it is
-   placed on the appropriate bin list.  The function returns the size
+   placed on the appropriate bin list.  If OLD_SIZE is not 0, P is a chunk
+   of that size in the tree and stays there.  The function returns the size
    of the new chunk.  */
 static INTERNAL_SIZE_T
 _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
-			mchunkptr nextchunk, INTERNAL_SIZE_T nextsize)
+			mchunkptr nextchunk, INTERNAL_SIZE_T nextsize,
+			INTERNAL_SIZE_T old_size)
 {
   if (nextchunk != av->top)
     {
@@ -6153,8 +7513,23 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
       bool nextinuse = inuse_bit_at_offset (nextchunk, nextsize);
 
       /* consolidate forward */
+      uintptr_t released = UINTPTR_MAX;
+      bool move = false;
       if (!nextinuse) {
-	unlink_chunk (av, nextchunk);
+	if (nextsize >= TRIM_MIN_SIZE && line_has (nextchunk))
+	  {
+	    released = ((struct line_node *) nextchunk)->released;
+	    move = old_size == 0 && line_enabled ();
+	  }
+	else if (nextsize >= TRIM_MIN_SIZE && line_enabled ())
+	  {
+	    line_use_cut (av, nextchunk);
+	    released = MAX (av->line_rest, (uintptr_t) nextchunk);
+	  }
+	if (!move)
+	  unlink_chunk (av, nextchunk);
+	else if (nextsize != prev_size (chunk_at_offset (nextchunk, nextsize)))
+	  malloc_printerr ("corrupted size vs. prev_size");
 	size += nextsize;
       } else
 	clear_inuse_bit_at_offset(nextchunk, 0);
@@ -6169,6 +7544,20 @@ _int_free_create_chunk (mstate av, mchunkptr p, INTERNAL_SIZE_T size,
 
              This branch is first in the if-statement to help branch
              prediction on consecutive adjacent frees. */
+          if (size >= TRIM_MIN_SIZE && line_enabled ())
+            {
+              set_head(p, size | PREV_INUSE);
+              set_foot(p, size);
+              if (old_size != 0)
+                line_grow (av, (struct line_node *) p, size - old_size,
+                           released);
+              else if (move)
+                line_move (av, (struct line_node *) nextchunk, p, size);
+              else
+                line_insert (av, p, released);
+              check_free_chunk(av, p);
+              return size;
+            }
           bck = unsorted_chunks (av);
           fwd = bck->fd;
           if (__glibc_unlikely (fwd->bk != bck))
@@ -6253,37 +7642,112 @@ trim_after_free (mstate av)
   __set_errno (err);
 }
 
+/* Return true if line_after_free can trim the top chunk of AV and it is worth
+   it: it is as large as the chunks in the trees, or it is all of a heap that
+   might go away.  */
+static bool
+line_can_trim_top (mstate av)
+{
+  return (line_top_enabled ()
+	  && (chunksize (av->top) >= TRIM_MIN_SIZE
+	      || (av != &main_arena
+		  && av->top == chunk_at_offset (heap_for_ptr (av->top),
+						 sizeof (heap_info)))));
+}
+
+/* Trim the top chunk of AV if there is more than KEEP bytes with the
+   RESIDENT ones outside of it.  Like other free memory, it is released in
+   steps of about a huge page and only if all of the step is beyond KEEP.
+   Memory before FLOOR stays.  Return true if memory was released.  */
+static bool
+line_trim_top (mstate av, INTERNAL_SIZE_T resident, INTERNAL_SIZE_T keep,
+	       uintptr_t floor)
+{
+  INTERNAL_SIZE_T size = chunksize (av->top);
+  struct line_time begin;
+  int trimmed = 0;
+
+  if (resident + size <= keep || !line_can_trim_top (av))
+    return false;
+
+  /* systrim and heap_trim can release this much.  Stop at the start of a huge
+     page if it is more than one.  With thp_pagesize they only release whole
+     huge pages.  */
+  size_t bytes = 0, rest = 0;
+  if (size > mp_.top_pad + MINSIZE + 1)
+    bytes = size - mp_.top_pad - MINSIZE - 1;
+  size_t step = mp_.thp_pagesize;
+  if (step == 0)
+    step = (((uintptr_t) av->top + size - 1) & (LINE_STEP - 1)) + 1;
+  if (bytes > step)
+    {
+      rest = bytes - step;
+      bytes = step;
+    }
+  /* Do not ask the system for the time if they would do nothing.  But
+     heap_trim can release a whole heap.  */
+  if (av == &main_arena
+      ? bytes < MAX (mp_.thp_pagesize, GLRO (dl_pagesize))
+      : (bytes < heap_for_ptr (av->top)->pagesize
+	 && av->top != chunk_at_offset (heap_for_ptr (av->top),
+					sizeof (heap_info))))
+    return false;
+  if (bytes > resident + size - keep
+      || (uintptr_t) av->top + size - bytes < floor
+      || !line_begin (av, &begin))
+    return false;
+
+  if (av != &main_arena)
+    trimmed = heap_trim (heap_for_ptr (av->top), mp_.top_pad + rest, true);
+#ifndef MORECORE_CANNOT_TRIM
+  else
+    trimmed = systrim (mp_.top_pad + rest, av);
+#endif
+  if (trimmed != 0)
+    line_pay (av, &begin);
+  return trimmed != 0;
+}
+
 /* If the total unused topmost memory exceeds trim threshold, ask malloc_trim
    to reduce top.  */
+static void
+trim_top (mstate av)
+{
+  /* Preserve errno.  */
+  int err = errno;
+
+  if (av == &main_arena)
+    {
+#ifndef MORECORE_CANNOT_TRIM
+      if (chunksize (av->top) >= mp_.trim_threshold)
+	systrim (mp_.top_pad, av);
+#endif
+    }
+  else
+    {
+      /* Always try heap_trim, even if the top chunk is not large,
+	 because the corresponding heap might go away.  */
+      heap_info *heap = heap_for_ptr (top (av));
+
+      assert (heap->ar_ptr == av);
+      heap_trim (heap, mp_.top_pad, false);
+    }
+
+  __set_errno (err);
+}
+
 static void
 _int_free_maybe_trim (mstate av, INTERNAL_SIZE_T size)
 {
   /* We don't want to trim on each free.  As a compromise, trimming is attempted
-     if ATTEMPT_TRIMMING_THRESHOLD is reached.  */
-  if (size >= ATTEMPT_TRIMMING_THRESHOLD)
-    {
-      /* Preserve errno.  */
-      int err = errno;
-
-      if (av == &main_arena)
-	{
-#ifndef MORECORE_CANNOT_TRIM
-	  if (chunksize (av->top) >= mp_.trim_threshold)
-	    systrim (mp_.top_pad, av);
-#endif
-	}
-      else
-	{
-	  /* Always try heap_trim, even if the top chunk is not large,
-	     because the corresponding heap might go away.  */
-	  heap_info *heap = heap_for_ptr (top (av));
-
-	  assert (heap->ar_ptr == av);
-	  heap_trim (heap, mp_.top_pad);
-	}
-
-      __set_errno (err);
-    }
+     if ATTEMPT_TRIMMING_THRESHOLD is reached.  Without a threshold set by the
+     user, line_after_free does it instead, as long as the arena has a thread:
+     this could be the last free in it.  */
+  if (size >= ATTEMPT_TRIMMING_THRESHOLD
+      && !av->no_mmap
+      && (!line_top_enabled ()
+	  || atomic_load_relaxed (&av->attached_threads) == 0))
+    trim_top (av);
 }
 
 /*
@@ -6358,6 +7822,32 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
                (unsigned long) (nb))
         {
           newp = oldp;
+          if (nextsize >= TRIM_MIN_SIZE && line_enabled ())
+            {
+              line_use (av, (uintptr_t) oldp + nb);
+              remainder = chunk_at_offset (oldp, nb);
+              remainder_size = newsize - nb;
+              if (remainder_size >= TRIM_MIN_SIZE)
+                {
+                  if (nextsize != prev_size (chunk_at_offset (next, nextsize)))
+                    malloc_printerr ("corrupted size vs. prev_size");
+                  if (line_has (next))
+                    line_move (av, (struct line_node *) next, remainder,
+                               remainder_size);
+                  else
+                    {
+                      unlink_chunk (av, next);
+                      set_head (remainder, remainder_size | PREV_INUSE);
+                      set_foot (remainder, remainder_size);
+                      line_insert (av, remainder,
+                                   MAX (av->line_rest, (uintptr_t) remainder));
+                    }
+                  set_head_size (oldp, nb | (av != &main_arena
+                                             ? NON_MAIN_ARENA : 0));
+                  check_inuse_chunk (av, oldp);
+                  return chunk2mem (oldp);
+                }
+            }
           unlink_chunk (av, next);
           /* After unlink_chunk, which reads the bin links that
              trim_note_alloc can write to.  */
@@ -6401,6 +7891,18 @@ _int_realloc (mstate av, mchunkptr oldp, INTERNAL_SIZE_T oldsize,
             {
               newsize += oldsize;
               newp = oldp;
+              /* What is left was never in use.  */
+              if (line_enabled () && chunk_at_offset (oldp, newsize) == av->top)
+                {
+                  remainder_size = newsize - nb + chunksize (av->top);
+                  av->top = chunk_at_offset (oldp, nb);
+                  set_head (av->top, remainder_size | PREV_INUSE);
+                  set_head_size (oldp, nb | (av != &main_arena
+                                             ? NON_MAIN_ARENA : 0));
+                  check_inuse_chunk (av, oldp);
+                  _int_free_maybe_trim (av, remainder_size);
+                  return chunk2mem (oldp);
+                }
             }
           else
             {
@@ -6519,7 +8021,7 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
       set_head_size (p, nb);
       INTERNAL_SIZE_T rest = size - nb;
       size = _int_free_create_chunk (av, remainder, rest, nextchunk,
-				     chunksize (nextchunk));
+				     chunksize (nextchunk), 0);
       bool trim = size >= TRIM_MIN_SIZE && trim_enabled ();
       if (__glibc_unlikely (trim))
 	trim_note_freed (av, remainder, size, 0, rest);
@@ -6541,13 +8043,13 @@ _int_memalign (mstate av, size_t alignment, size_t bytes)
  */
 
 /* Return the whole pages of PAGESIZE bytes inside free chunk P of SIZE
-   bytes to the system.  The first SKIP bytes of the chunk are kept,
+   bytes in AV to the system.  The first SKIP bytes of the chunk are kept,
    because they hold the chunk header and the bin links.  Return 1 if
    the pages were returned and 0 if the chunk has none.  Return -1 if
    madvise failed, which it can do after returning some of the pages,
    for instance when it reaches a locked page.  */
 static int
-release_free_pages (mchunkptr p, INTERNAL_SIZE_T size, size_t skip,
+release_free_pages (mstate av, mchunkptr p, INTERNAL_SIZE_T size, size_t skip,
 		    size_t pagesize)
 {
   const size_t psm1 = pagesize - 1;
@@ -6571,7 +8073,8 @@ release_free_pages (mchunkptr p, INTERNAL_SIZE_T size, size_t skip,
   /* When debugging we simulate destroying the memory content.  */
   memset (paligned_mem, 0x89, size & ~psm1);
 #endif
-  if (__madvise (paligned_mem, size & ~psm1, MADV_DONTNEED) != 0)
+  if (heap_release (av, (uintptr_t) paligned_mem,
+		    (uintptr_t) paligned_mem + (size & ~psm1)) != 0)
     return -1;
   return 1;
 }
@@ -6598,14 +8101,46 @@ mtrim (mstate av, size_t pad)
             size_t skip = sizeof (struct malloc_chunk);
             if (trim_enabled () && size >= TRIM_MIN_SIZE)
               skip = TRIM_KEEP;
-            int released = release_free_pages (p, size, skip, ps);
+            int released = release_free_pages (av, p, size, skip, ps);
             if (released != 0)
               result = 1;
             if ((released > 0 || (MALLOC_DEBUG && released < 0))
                 && __glibc_unlikely (trim_enabled ()))
               trim_note_trimmed (p, released > 0);
+            if (released > 0 && line_enabled () && p == line_outside (av))
+              av->line_rest = MIN (av->line_rest,
+                                   line_first_page ((struct line_node *) p));
           }
       }
+
+  /* Also those that count as released: madvise can have failed, and the
+     kernel can have brought pages back for a huge page.  */
+  for (struct line_node *n = line_successor (av, NULL); n != NULL;
+       n = line_successor (av, n))
+    {
+      uintptr_t lo = line_first_page (n);
+      uintptr_t hi = ALIGN_DOWN ((uintptr_t) n + chunksize (&n->chunk), ps);
+      if (lo >= hi)
+	continue;
+      if (chunksize (&n->chunk) != prev_size (next_chunk (&n->chunk)))
+	malloc_printerr ("corrupted size vs. prev_size");
+      result = 1;
+      if (heap_release (av, lo, hi) == 0
+	  && n->released > lo)
+	{
+	  av->line_released += n->released - lo;
+	  n->released = lo;
+	  line_pull_up (n);
+	}
+    }
+
+  /* free leaves the top chunk of the other arenas to line_after_free.  */
+  if (av != &main_arena && line_top_enabled ())
+    while (heap_trim (heap_for_ptr (av->top), pad, true))
+      result = 1;
+  /* Also the rest of the huge page in which the heap ends.  */
+  if (av != &main_arena)
+    shrink_heap (heap_for_ptr (av->top), 0);
 
 #ifndef MORECORE_CANNOT_TRIM
   if (av == &main_arena)
@@ -6667,6 +8202,10 @@ __malloc_usable_size (void *m)
 }
 #endif /* IS_IN (libc) */
 
+/* Blocks of up to SMALL_MAX bytes, in small.c, which gets memory for them from
+   the arenas.  Return how much of it is free.  */
+static size_t small_unused (size_t *blocks);
+
 /*
    ------------------------------ mallinfo ------------------------------
    Accumulate malloc statistics for arena AV into M.
@@ -6685,6 +8224,8 @@ int_mallinfo (mstate av, struct mallinfo2 *m)
   /* Account for top */
   avail = chunksize (av->top);
   nblocks = 1;  /* top always exists */
+  avail += av->line_free;
+  nblocks += av->line_count;
 
   /* traverse regular bins */
   for (i = 1; i < NBINS; ++i)
@@ -6718,6 +8259,7 @@ __libc_mallinfo2 (void)
   mstate ar_ptr;
 
   memset (&m, 0, sizeof (m));
+  size_t blocks, unused = small_unused (&blocks);
   ar_ptr = &main_arena;
   do
     {
@@ -6729,6 +8271,10 @@ __libc_mallinfo2 (void)
     }
   while (ar_ptr != &main_arena);
 
+  unused = MIN (unused, m.uordblks);
+  m.ordblks += blocks;
+  m.uordblks -= unused;
+  m.fordblks += unused;
   return m;
 }
 libc_hidden_def (__libc_mallinfo2)
@@ -6763,7 +8309,8 @@ __malloc_stats (void)
 {
   int i;
   mstate ar_ptr;
-  unsigned int in_use_b = mp_.mmapped_mem, system_b = in_use_b;
+  size_t in_use_b = mp_.mmapped_mem, system_b = in_use_b;
+  size_t blocks, unused = small_unused (&blocks);
 
   _IO_flockfile (stderr);
   int old_flags2 = stderr->_flags2;
@@ -6789,9 +8336,14 @@ __malloc_stats (void)
       if (ar_ptr == &main_arena)
         break;
     }
+  unused = MIN (unused, in_use_b);
+  in_use_b -= unused;
+  /* The arenas count each slab of small.c as used.  */
+  fprintf (stderr, "Slabs of small blocks:\n");
+  fprintf (stderr, "free bytes       = %10u\n", (unsigned int) unused);
   fprintf (stderr, "Total (incl. mmap):\n");
-  fprintf (stderr, "system bytes     = %10u\n", system_b);
-  fprintf (stderr, "in use bytes     = %10u\n", in_use_b);
+  fprintf (stderr, "system bytes     = %10u\n", (unsigned int) system_b);
+  fprintf (stderr, "in use bytes     = %10u\n", (unsigned int) in_use_b);
   fprintf (stderr, "max mmap regions = %10u\n", (unsigned int) mp_.max_n_mmaps);
   fprintf (stderr, "max mmap bytes   = %10lu\n",
            (unsigned long) mp_.max_mmapped_mem);
@@ -6809,6 +8361,7 @@ do_set_trim_threshold (size_t value)
   LIBC_PROBE (memory_mallopt_trim_threshold, 3, value, mp_.trim_threshold,
 	      mp_.no_dyn_threshold);
   mp_.trim_threshold = value;
+  mp_.trim_threshold_set = true;
   mp_.no_dyn_threshold = 1;
   return 1;
 }
@@ -7265,8 +8818,8 @@ __malloc_info (int options, FILE *fp)
     return EINVAL;
 
   int n = 0;
-  size_t total_nblocks = 0;
-  size_t total_avail = 0;
+  size_t total_nblocks;
+  size_t total_avail = small_unused (&total_nblocks);
   size_t total_system = 0;
   size_t total_max_system = 0;
   size_t total_aspace = 0;
@@ -7309,7 +8862,22 @@ __malloc_info (int options, FILE *fp)
 	  sizes[i - 1].from = ~((size_t) 0);
 	  sizes[i - 1].to = sizes[i - 1].total
 					  = sizes[i - 1].count = 0;
+	}
+      for (struct line_node *l = line_successor (ar_ptr, NULL); l != NULL;
+	   l = line_successor (ar_ptr, l))
+	{
+	  size_t size = chunksize (&l->chunk);
+	  size_t i = largebin_index (size);
+	  ++sizes[i - 1].count;
+	  sizes[i - 1].total += size;
+	  sizes[i - 1].from = MIN (sizes[i - 1].from, size);
+	  sizes[i - 1].to = MAX (sizes[i - 1].to, size);
+	}
 
+      for (size_t i = 1; i < NBINS; ++i)
+	{
+	  bin = bin_at (ar_ptr, i);
+	  r = bin->fd;
 	  if (r != NULL)
 	    while (r != bin)
 	      {
@@ -7407,7 +8975,7 @@ __malloc_info (int options, FILE *fp)
 	   "<aspace type=\"total\" size=\"%zu\"/>\n"
 	   "<aspace type=\"mprotect\" size=\"%zu\"/>\n"
 	   "</malloc>\n",
-	   total_nblocks, total_avail,
+	   total_nblocks, MIN (total_avail, total_system),
 	   mp_.n_mmaps, mp_.mmapped_mem,
 	   total_system, total_max_system,
 	   total_aspace, total_aspace_mprotect);
