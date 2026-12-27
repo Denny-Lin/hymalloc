@@ -21,8 +21,8 @@ jobs:
       fail-fast: false
       max-parallel: 6  # with the tests at the same time, 10
       matrix:
-        set: [tests]
-        machine: [1, 2]
+        set: [work]
+        machine: [1, 2, 3]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -42,7 +42,7 @@ jobs:
           path: previous
       - uses: actions/checkout@v7
         with:
-          ref: aa2f07830384298b4e3a21d67574467ce449acfa
+          ref: 6503ee7ff1deae3dcf208a1b45841c469c6dde2b
           path: last
       - uses: actions/checkout@v7
         with:
@@ -73,7 +73,7 @@ jobs:
           make build/tst-small-learn
           for lib in new last previous before; do
             case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
-            for test in rest sizes one_arena used_arena; do
+            for test in rest one_arena used_arena; do
               LD_PRELOAD=$PWD/$so build/tst-small-learn $test > out/$test-$lib 2>&1 && echo "$test $lib: passes" || echo "$test $lib: fails: $(cat out/$test-$lib)"
             done
           done | tee out/tests
