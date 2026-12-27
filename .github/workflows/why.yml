@@ -24,16 +24,19 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         machine: [1, 2, 3, 4]
         exclude:
-          - {os: ubuntu-24.04, machine: 3}
-          - {os: ubuntu-24.04, machine: 4}
+          - {os: ubuntu-24.04-arm, machine: 4}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
           ref: v0.3.0
           path: old
+      - uses: actions/checkout@v7
+        with:
+          ref: 6f8bc0b6bb9b4565704fddc07754ee1e0eccc0a6
+          path: before
       - uses: actions/checkout@v7
         with:
           repository: daanx/mimalloc-bench
@@ -47,10 +50,13 @@ jobs:
           sudo sysctl -w kernel.perf_event_paranoid=-1
           make libhymalloc.so
           make -C old libhymalloc.so
+          make -C before libhymalloc.so
           sh bench/programs/build.sh mimalloc-bench/bench bin
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
-      - name: Slabs that start at different places
-        run: sh bench/why/color.sh bin out old/libhymalloc.so
+      - name: The fast ways
+        run: |
+          sh bench/why/fast.sh bin mimalloc-bench/bench out before=before/libhymalloc.so old=old/libhymalloc.so ||
+            { tail -20 out/errors out/calls/errors; exit 1; }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
