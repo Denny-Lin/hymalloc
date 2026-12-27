@@ -19,9 +19,9 @@ jobs:
     name: ${{ matrix.set }}, ${{ matrix.os }}, machine ${{ matrix.machine }}
     strategy:
       fail-fast: false
-      max-parallel: 6  # with the tests at the same time, 10
+      max-parallel: 5  # with the tests at the same time, 10
       matrix:
-        set: [work]
+        set: [blocks]
         machine: [1, 2, 3]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
@@ -30,53 +30,24 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
-          ref: v0.3.0
-          path: old
-      - uses: actions/checkout@v7
-        with:
-          ref: 05bb211fe2e940f10f69b829d6afdd76c317ea3f
-          path: before
-      - uses: actions/checkout@v7
-        with:
-          ref: c4b49f7b240837b1938ae1fbce6ae484aac715c3
-          path: previous
-      - uses: actions/checkout@v7
-        with:
-          ref: 6503ee7ff1deae3dcf208a1b45841c469c6dde2b
+          ref: 265ee0cc4c4b7c47f43e7ec5d2bcc53bb25bd99e
           path: last
-      - uses: actions/checkout@v7
-        with:
-          repository: daanx/mimalloc-bench
-          ref: 79054440fe3de71e812dd53fbdae2d294cc96c67
-          path: mimalloc-bench
       - name: Build
         run: |
           mkdir out
           lscpu | tee out/machine
           echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
-          sudo sysctl -w kernel.perf_event_paranoid=-1
+          uname -r | tee -a out/machine
           make libhymalloc.so
-          make -C old libhymalloc.so
-          make -C before libhymalloc.so
-          make -C previous libhymalloc.so
           make -C last libhymalloc.so
-          sh bench/programs/build.sh mimalloc-bench/bench bin
-          gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
-      # Uses are remembered for one to two minutes, and nothing goes back before.
-      # Two at a time, so that the memory of the machine is enough.
-      # Two versions twice, to show how much differs by chance.
-      - name: The slowest calls
-        if: matrix.set == 'work'
-        run: python3 bench/why/why.py . work now=libhymalloc.so last=last/libhymalloc.so last2=last/libhymalloc.so old=old/libhymalloc.so | tee out/why
-      - name: Do the new tests notice what they are for
+          cp last/libhymalloc.so same.so
+          gcc -O2 -Wall -Wextra -Werror -o blocks bench/why/blocks.c
+      # "same" is the same version as "last": what differs between them is noise.
+      - name: Large blocks
         run: |
-          make build/tst-small-learn
-          for lib in new last previous before; do
-            case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
-            for test in rest one_arena used_arena; do
-              LD_PRELOAD=$PWD/$so build/tst-small-learn $test > out/$test-$lib 2>&1 && echo "$test $lib: passes" || echo "$test $lib: fails: $(cat out/$test-$lib)"
-            done
-          done | tee out/tests
+          python3 bench/why/blocks.py ./blocks 10 77${{ matrix.machine }} \
+            new=libhymalloc.so last=last/libhymalloc.so same=same.so \
+            > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
