@@ -22,7 +22,7 @@ jobs:
       max-parallel: 5  # with the tests at the same time, 10
       matrix:
         set: [blocks]
-        machine: [1, 2, 3]
+        machine: [1, 2, 3, 4]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -41,8 +41,7 @@ jobs:
           make libhymalloc.so
           make -C last libhymalloc.so
           cp last/libhymalloc.so same.so
-          # Half and twice as many places, and the start of the block also at
-          # different places of its page.
+          # Is there a difference if the places are closer together or farther apart?
           variant () {
             mkdir -p "variants/$1"
             cp -R Makefile src "variants/$1"
@@ -58,18 +57,15 @@ jobs:
           END
             make -C "variants/$1" libhymalloc.so > /dev/null
           }
-          variant half '% (*size / 64 / pagesize)' '% (*size / 128 / pagesize)' 1
-          variant twice '% (*size / 64 / pagesize)' '% (*size / 32 / pagesize)' 1
-          variant line '	size = whole;' '	{ size = whole; padding += -((uintptr_t) mm + pagesize) % heap_huge_page () / pagesize * 64 % pagesize; }' 1 \
-            '      || __glibc_unlikely (!powerof2 (mem & (pagesize - 1))))' '      || (mem & 15) != 0)' 2
+          variant step9 'MMAP_STEP (17 * 64)' 'MMAP_STEP (9 * 64)' 1
+          variant step33 'MMAP_STEP (17 * 64)' 'MMAP_STEP (33 * 64)' 1
           gcc -O2 -Wall -Wextra -Werror -o blocks bench/why/blocks.c
       # "same" is the same version as "last": what differs between them is noise.
       - name: Large blocks
         run: |
-          python3 bench/why/blocks.py ./blocks 10 78${{ matrix.machine }} \
+          python3 bench/why/blocks.py ./blocks 10 79${{ matrix.machine }} \
             new=libhymalloc.so last=last/libhymalloc.so same=same.so \
-            half=variants/half/libhymalloc.so twice=variants/twice/libhymalloc.so \
-            line=variants/line/libhymalloc.so \
+            step9=variants/step9/libhymalloc.so step33=variants/step33/libhymalloc.so \
             > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
       - uses: actions/upload-artifact@v7
         if: always()
