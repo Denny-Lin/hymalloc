@@ -45,7 +45,7 @@ _Static_assert (sizeof (void *) == 8 && MALLOC_ALIGNMENT == 16
    above it.  */
 #define SMALL_MAX 65536UL
 
-/* TO LEARN: not possible, since small_class computes the class with shifts.
+/* TO LEARN: not possible, since small_round computes the size with shifts.
    16 to 128 in steps of 16, then 8 sizes between a power of 2 and the next,
    so that at most 15 bytes or 1/8 of the bytes asked for are wasted.
    SMALL_PIECE is in malloc.c.  */
@@ -106,16 +106,17 @@ _Static_assert (sizeof (void *) == 8 && MALLOC_ALIGNMENT == 16
 #define SMALL_SPINS 100
 
 /* TO LEARN: the longest time in ms between two looks for idle memory if the
-   last ones found nothing to do.  Up to this, it is learned: twice as many calls
-   of the slow way of free each time.  An estimate: 1/256 of the time for which
-   uses are remembered, 234 ms, so that idle memory goes hardly later than with a
-   look at each step of the clock, unless a thread suddenly frees much less
-   often than before.  A look that finds nothing takes 0.3 to 0.9 us, measured on
-   arm64 and x86-64.  With one for each step of 4 ms, these were about half of the
-   slowest 1 in 10000 frees.  The same on all machines, since it depends on
-   LINE_INTERVAL.  From: how much idle memory a look finds, and for how
-   long it was idle.  */
-#define SMALL_REST (LINE_INTERVAL / 256)
+   last ones found nothing to do.  Up to this, it is learned: twice as long each
+   time.  An estimate: 1/1024 of the time for which uses are remembered, 58 ms.
+   Each look is at one bin or one arena, so that a program with 100 of them of
+   which one thread still frees begins to give their memory back up to 20 s later
+   than with a look at each step of the clock.  A look that finds nothing takes
+   0.15 to 1.6 us, measured on x86-64 and arm64 processors with a clock with steps
+   of 1 ms.  With one look for each step, these were about half of the slowest 1
+   in 10000 frees of a busy thread there; it is less if the steps are longer, as
+   the system chooses them, up to 10 ms.  From: how much idle memory a look finds,
+   and for how long it was idle.  */
+#define SMALL_REST (LINE_INTERVAL / 1024)
 
 /* The table covers 48 bits of address, 2 GiB in each leaf.
    TO LEARN: not possible, since each free shifts by them.  Linux gives a
@@ -285,7 +286,11 @@ static __thread uint64_t small_clock attribute_tls_model_ie;
 static __thread int small_skips, small_skips_next attribute_tls_model_ie;
 static __thread uint64_t small_next attribute_tls_model_ie;	/* When it can call small_relax, in ns.  */
 static __thread bool small_more attribute_tls_model_ie;	/* There is more to do.  */
-static __thread uint8_t small_turn attribute_tls_model_ie;	/* See small_release_idle.  */
+/* These four: see small_release_idle.  */
+static __thread uint8_t small_turn attribute_tls_model_ie;
+static __thread uint8_t small_quiet attribute_tls_model_ie;	/* Looks that found nothing, up to 2.  */
+static __thread uint16_t small_rest attribute_tls_model_ie;	/* Time in ms until the next look.  */
+static __thread uint32_t small_looked attribute_tls_model_ie;	/* When that was, in ms.  */
 
 /* Bits 3 to 18 of TOP of the packs in use when small_drain_own has looked last.
    A class for which they are still the same is not used, or as good as not.  Not
@@ -347,12 +352,14 @@ small_unlock (hymalloc_lock_t *lock)
    compute them takes instructions of which each waits for the one before, and
    malloc waits for all of them.
    TO LEARN: the size of the table.  An estimate: 256 bytes are four lines of the
-   cache on most machines, of which a program only uses those with its sizes, and
-   few programs often allocate larger blocks.  For those with sizes on both sides
-   of the limit, the processor has to guess whether the table is used: a limit of
-   128 bytes, without a table, made larson 2 to 3% slower.  A table for 1024
-   bytes was about as good.  From: how many blocks are larger, and how often the
-   lines are not in the cache.  */
+   cache on most machines, where the table begins with a line, and a program only
+   uses those with its sizes.  Few programs often allocate larger blocks.  For
+   those with sizes on both sides of the limit, the processor has to guess
+   whether the table is used: a limit of 128 bytes, without a table, made larson
+   3% slower on average, and up to 6%.  A table for 1024 bytes was about as good.
+   Measured on x86-64 processors of two makers and one arm64 processor, but not on
+   others.  From: how many blocks are larger, and how often the lines are not in
+   the cache.  */
 #define SMALL_TABLE 4096
 #define SMALL_1(c) (c)
 #define SMALL_2(c) SMALL_1 (c), SMALL_1 (c)
@@ -1705,7 +1712,7 @@ small_relax_paid (uint64_t now)
    long as no slab becomes free, this does it instead.  There are three things
    to do, of which it does one at a time, in turn, so that no call takes long:
    one for each step of the clock while there is something to do, and less and
-   less often while there is not.  */
+   less often, up to SMALL_REST, while there is not.  */
 static void
 small_release_idle (void *mem)
 {
@@ -1721,10 +1728,19 @@ small_release_idle (void *mem)
 	small_relax_paid (now);
       return;
     }
+  uint32_t since = (uint32_t) now - small_looked;
+  small_clock = now;
+  if (since < small_rest)
+    {
+      /* Read the clock about as often as it goes on, so that a thread that
+	 becomes less busy soon notices that the rest is over.  */
+      small_skips = small_skips_next /= 2;
+      return;
+    }
+  small_looked = now;
+  small_skips = small_skips_next = 0;
   /* When an arena has spent time, or 0: if it did so now, there can be more.  */
   uint64_t next = 0;
-  bool late = now - small_clock > SMALL_REST;
-  small_clock = now;
   small_turn = small_turn < 2 ? small_turn + 1 : 0;
   if (small_turn == 0)
     small_relax_paid (now);
@@ -1744,9 +1760,14 @@ small_release_idle (void *mem)
     }
   else
     next = small_release_ended (now);
-  small_skips_next = (late || small_more || next >= now
-		      ? 0 : MIN (2 * small_skips_next + 1, TRIM_SKIP_MAX));
-  small_skips = small_skips_next;
+  /* Rest only after a look of each kind has found nothing, and begin again if
+     the thread did not call this for a while.  */
+  if (small_more || next >= now || since >= 2 * SMALL_REST)
+    small_quiet = small_rest = 0;
+  else if (small_quiet < 2)
+    small_quiet++;
+  else
+    small_rest = MIN (2 * small_rest + 1, SMALL_REST);
 }
 
 /* malloc and free.  */

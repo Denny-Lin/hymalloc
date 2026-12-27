@@ -25,13 +25,17 @@ static volatile int64_t clock_ms = 1000000;
 static __thread int64_t late;
 static volatile int cost;		/* Each look at the precise clock takes
 					   so many ms.  */
+static volatile int precise;		/* How many of them there were.  */
 
 int
 clock_gettime (clockid_t id, struct timespec *t)
 {
   int result = syscall (SYS_clock_gettime, id, t);
   if (id == CLOCK_MONOTONIC)
-    clock_ms += cost;
+    {
+      clock_ms += cost;
+      precise++;
+    }
   if (id == CLOCK_MONOTONIC || id == CLOCK_MONOTONIC_COARSE)
     *t = (struct timespec) { (clock_ms - late) / 1000,
 			     (clock_ms - late) % 1000 * 1000000 };
@@ -60,7 +64,9 @@ get_nprocs (void)
 
 /* Exchange the two packs of the thread TIMES times, for which it needs no bin.
    Once after the clock has gone on, free looks for something to do, one of three
-   things in turn, but maybe only at the 257th exchange.  */
+   things in turn, but maybe only at the 257th exchange.  If it has found nothing,
+   it rests for up to 58 ms, but not if the last look was REST ms ago.  */
+enum { REST = 120 };
 static void
 exchange (int times)
 {
@@ -79,10 +85,10 @@ exchange (int times)
 static void
 look (int ms, int count)
 {
-  clock_ms += ms - 3 * count;
+  clock_ms += ms;
   for (int i = 0; i < 3 * count; i++)
     {
-      clock_ms++;
+      clock_ms += i % 3 == 0 ? REST : 1;
       exchange (300);
     }
 }
@@ -321,6 +327,45 @@ test_budget (void)
   CHECK_PACKS (N, N / 2, N);
 }
 
+/* A busy thread that has nothing to do looks less and less often, but if it
+   becomes less busy, it does not take many calls until it looks again.  Each
+   third look needs the precise clock, twice.  */
+static void
+test_rest (void)
+{
+  enum { STEPS = 2000, BUSY = 40, LEAST = 58 };
+  exchange (10);
+  look (60000, 1);
+  go_on ();
+  for (int round = 0; round < 8; round++)
+    {
+      for (int i = 0; i < STEPS; i++)
+	{
+	  if (i == STEPS / 2)
+	    precise = 0;
+	  clock_ms++;
+	  exchange (BUSY);
+	}
+      /* Twice as many as there should be.  */
+      if (precise > 2 * 2 * (STEPS / 2 / LEAST / 3 + 1))
+	FAIL ("the precise clock was read %d times in %d ms", precise,
+	      STEPS / 2);
+      if (precise == 0)
+	FAIL ("no look in %d ms", STEPS / 2);
+      /* Not at the same place each time.  */
+      exchange (round * 5);
+      int calls = 0;
+      for (precise = 0; precise == 0 && calls < 1000; calls++)
+	{
+	  clock_ms += 1000;
+	  exchange (1);
+	}
+      /* It skips up to about as many as in two steps.  */
+      if (calls > 3 * BUSY)
+	FAIL ("%d calls until the next look", calls);
+    }
+}
+
 /* A thread that has read the clock at the same step as the one that has begun
    to watch the packs, or before, does not find that they were not needed.  */
 static pthread_barrier_t barrier;
@@ -354,7 +399,7 @@ test_step (void)
       pthread_t t;
       if (i == 6)
 	look (10, 1);
-      clock_ms += 10;
+      clock_ms += REST;
       exchange (300);
       CHECK (pthread_barrier_init (&barrier, NULL, 2) == 0);
       CHECK (pthread_create (&t, NULL, look_too, (void *) (i % 6 / 3)) == 0);
@@ -367,7 +412,7 @@ test_step (void)
 	      free_shuffled (FEW);
 	    }
 	  pthread_barrier_wait (&barrier);
-	  clock_ms += 10;
+	  clock_ms += REST;
 	  exchange (300);
 	  int before = from_packs (FEW);
 	  pthread_barrier_wait (&barrier);
@@ -718,7 +763,7 @@ test_dlopen_again (void)
 #define T(name) { #name, test_##name }
 static const struct { const char *name; void (*test) (void); } tests[]
   = { T (keep), T (trim), T (wait), T (half), T (other_size),
-      T (budget), T (step), T (going), T (own), T (own_packs),
+      T (budget), T (rest), T (step), T (going), T (own), T (own_packs),
       T (room), T (parts), T (idle_slab),
       T (shared_end),
       T (no_part), T (dlopen), T (no_part_again), T (dlopen_again) };
