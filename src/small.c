@@ -302,7 +302,7 @@ static __thread bool small_more attribute_tls_model_ie;	/* There is more to do. 
 static __thread uint8_t small_turn attribute_tls_model_ie;
 static __thread uint8_t small_quiet attribute_tls_model_ie;	/* Looks that found nothing, up to 2.  */
 static __thread uint16_t small_rest attribute_tls_model_ie;	/* Time in ms until the next look.  */
-static __thread uint32_t small_looked attribute_tls_model_ie;	/* When that was, in ms.  */
+static __thread uint32_t small_looked attribute_tls_model_ie;	/* Time in ms of the last look.  */
 
 /* Bits 3 to 18 of TOP of the packs in use when small_drain_own has looked last.
    A class for which they are still the same is not used, or as good as not.  Not
@@ -365,13 +365,14 @@ small_unlock (hymalloc_lock_t *lock)
    malloc waits for all of them.
    TO LEARN: the size of the table.  An estimate: 256 bytes are four lines of the
    cache on most machines, where the table begins with a line, and a program only
-   uses those with its sizes.  Few programs often allocate larger blocks.  For
-   those with sizes on both sides of the limit, the processor has to guess
-   whether the table is used: a limit of 128 bytes, without a table, made larson
-   3% slower on average, and up to 6%.  A table for 1024 bytes was about as good.
-   Measured on x86-64 processors of two makers and one arm64 processor, but not on
-   others.  From: how many blocks are larger, and how often the lines are not in
-   the cache.  */
+   uses those with its sizes.  Programs that often allocate larger blocks are
+   thought to be few.  For those with sizes on both sides of the limit, the
+   processor has to guess whether the table is used: a limit of 128 bytes, without
+   a table, made larson 3% slower on average, and up to 6%.  A table for 1024
+   bytes was about as good.  Measured on x86-64 processors of two makers, where
+   cfrac became up to 2% faster, but not on all of them, and on one arm64
+   processor, where it did not.  From: how many blocks are larger, and how often
+   the lines are not in the cache.  */
 #define SMALL_TABLE 4096
 #define SMALL_1(c) (c)
 #define SMALL_2(c) SMALL_1 (c), SMALL_1 (c)
@@ -381,14 +382,14 @@ small_unlock (hymalloc_lock_t *lock)
 #define SMALL_NEXT_8(times, c) \
   times (c), times ((c) + 1), times ((c) + 2), times ((c) + 3), \
   times ((c) + 4), times ((c) + 5), times ((c) + 6), times ((c) + 7)
-static const uint8_t small_table[] __attribute__ ((aligned (64))) =
+static const uint8_t small_classes[] __attribute__ ((aligned (64))) =
 {
   SMALL_NEXT_8 (SMALL_1, 0), SMALL_NEXT_8 (SMALL_1, 8),
   SMALL_NEXT_8 (SMALL_2, 16), SMALL_NEXT_8 (SMALL_4, 24),
   SMALL_NEXT_8 (SMALL_8, 32), SMALL_NEXT_8 (SMALL_16, 40)
 };
-_Static_assert (sizeof small_table == SMALL_TABLE / 16,
-		"small_table does not fit SMALL_TABLE");
+_Static_assert (sizeof small_classes == SMALL_TABLE / 16,
+		"small_classes does not fit SMALL_TABLE");
 
 /* The class of blocks for BYTES, from 1 to SMALL_MAX.  */
 static __always_inline unsigned int
@@ -396,7 +397,7 @@ small_class (size_t bytes)
 {
   size_t n = bytes - 1;
   if (__glibc_likely (n < SMALL_TABLE))
-    return small_table[n >> 4];
+    return small_classes[n >> 4];
   unsigned int shift = 60 - __builtin_clzl (n);
   return ((shift - 4) << 3) + (n >> shift);
 }
@@ -1415,9 +1416,9 @@ small_release_arena (mstate av)
 
 /* Nobody frees in an arena any more if its threads have ended, or if they wait
    and other threads have freed their blocks.  Look at one arena at the time
-   NOW, in turn, but not if somebody else has done that since the last time.
-   All of them together have the budget of one.  Return as small_release_arena
-   does.  */
+   NOW, in turn, but not if somebody else has done that since the last time, and
+   stay there while it has more to release.  All of them together have the budget
+   of one.  Return as small_release_arena does.  */
 static uint64_t
 small_release_ended (uint64_t now)
 {
@@ -1429,8 +1430,8 @@ small_release_ended (uint64_t now)
   if (now < time)
     return time;
   /* After this, all of a new arena is seen.  */
-  mstate av = __atomic_load_n (&atomic_load_relaxed (&last)->next,
-			       __ATOMIC_ACQUIRE);
+  mstate before = atomic_load_relaxed (&last);
+  mstate av = __atomic_load_n (&before->next, __ATOMIC_ACQUIRE);
   atomic_store_relaxed (&last, av);
   uint64_t clock = atomic_load_relaxed (&av->line_clock);
   if (atomic_load_relaxed (&av->attached_threads) != 0
@@ -1440,6 +1441,9 @@ small_release_ended (uint64_t now)
       return 0;
     }
   time = small_release_arena (av);
+  /* Only a small part goes at once.  */
+  if (time >= now)
+    atomic_store_relaxed (&last, before);
   atomic_store_relaxed (&next, time);
   atomic_store_relaxed (&av->line_seen,
 			atomic_load_relaxed (&av->line_clock));
@@ -1740,18 +1744,19 @@ small_release_idle (void *mem)
 	small_relax_paid (now);
       return;
     }
-  uint32_t since = (uint32_t) now - small_looked;
-  bool often = now - small_clock < small_rest / SMALL_READS;
+  small_skips_next = (now - small_clock < small_rest / SMALL_READS
+		      ? MIN (2 * small_skips_next + 1, TRIM_SKIP_MAX)
+		      : small_skips_next / 2);
   small_clock = now;
+  uint32_t since = (uint32_t) now - small_looked;
   if (since < small_rest)
     {
-      small_skips_next = (often ? MIN (2 * small_skips_next + 1, TRIM_SKIP_MAX)
-			  : small_skips_next / 2);
       small_skips = small_skips_next;
       return;
     }
   small_looked = now;
-  /* When an arena has spent time, or 0: if it did so now, there can be more.  */
+  /* When an arena can spend time again, or 0: not before NOW if it did so now,
+     and then there can be more.  */
   uint64_t next = 0;
   small_turn = small_turn < 2 ? small_turn + 1 : 0;
   if (small_turn == 0)
@@ -1773,7 +1778,10 @@ small_release_idle (void *mem)
   else
     next = small_release_ended (now);
   /* Rest only after a look of each kind has found nothing, and begin again if
-     the thread did not call this for a while.  */
+     the thread did not call this for a while.
+     TO LEARN: that is twice SMALL_REST, an estimate.  It has to be more than
+     the longest rest, of which a look can be up to 1/4 late, and one step of the
+     clock.  From: the usual time between two calls of the thread.  */
   if (small_more || next >= now || since >= 2 * SMALL_REST)
     small_quiet = small_rest = 0;
   else if (small_quiet < 2)

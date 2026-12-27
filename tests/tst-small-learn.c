@@ -26,6 +26,7 @@ static __thread int64_t late;
 static volatile int cost;		/* Each look at the precise clock takes
 					   so many ms.  */
 static volatile int precise;		/* How many of them there were.  */
+static volatile int coarse;		/* The same for the other clock.  */
 
 int
 clock_gettime (clockid_t id, struct timespec *t)
@@ -36,6 +37,8 @@ clock_gettime (clockid_t id, struct timespec *t)
       clock_ms += cost;
       precise++;
     }
+  else if (id == CLOCK_MONOTONIC_COARSE)
+    coarse++;
   if (id == CLOCK_MONOTONIC || id == CLOCK_MONOTONIC_COARSE)
     *t = (struct timespec) { (clock_ms - late) / 1000,
 			     (clock_ms - late) % 1000 * 1000000 };
@@ -342,7 +345,7 @@ test_rest (void)
       for (int i = 0; i < STEPS; i++)
 	{
 	  if (i == STEPS / 2)
-	    precise = 0;
+	    precise = coarse = 0;
 	  clock_ms++;
 	  exchange (BUSY);
 	}
@@ -352,6 +355,9 @@ test_rest (void)
 	      STEPS / 2);
       if (precise == 0)
 	FAIL ("no look in %d ms", STEPS / 2);
+      /* About 8 times in each rest, and never more than twice that.  */
+      if (coarse > 2 * 8 * (STEPS / 2 / LEAST + 1))
+	FAIL ("the clock was read %d times in %d ms", coarse, STEPS / 2);
       /* Not at the same place each time.  */
       for (int i = 0; i < round * 5; i++)
 	{
@@ -645,8 +651,8 @@ test_idle_slab (void)
     }
   if (!slab_went (slab))
     FAIL ("the slab is still there");
-  /* Needed once in 1.5 s, it goes too early about 9 times: after 3 ms, 6 ms and
-     so on.  A slab has 15 free blocks.  */
+  /* Needed once in 1.5 s, it goes too early several times: after a few ms, then
+     after at least twice that, and so on.  A slab has 15 free blocks.  */
   size_t before = 0, after = 0;
   for (int i = 0; i < 15; i++)
     {
@@ -660,6 +666,77 @@ test_idle_slab (void)
   if (after + 8 < before)
     FAIL ("the slab goes each time");
   free (end);
+}
+
+/* The memory of one arena goes back in small steps, one soon after the other,
+   also if there are many others that have none, and nobody uses them.  */
+enum { WAITING = 8, BLOCKS = 400, LARGE = 100 << 10 };
+static char *large[BLOCKS];
+
+static size_t
+resident (void)
+{
+  size_t pages = 0;
+  FILE *f = fopen ("/proc/self/statm", "r");
+  CHECK (f != NULL && fscanf (f, "%*u %zu", &pages) == 1);
+  fclose (f);
+  return pages * getpagesize ();
+}
+
+static void *
+wait_with_arena (void *arg)
+{
+  if (arg != NULL)
+    for (int i = 0; i < BLOCKS; i++)
+      memset (large[i] = xmalloc (LARGE), 1, LARGE);
+  else
+    free (xmalloc (LARGE));
+  pthread_barrier_wait (&barrier);
+  pthread_barrier_wait (&barrier);
+  return NULL;
+}
+
+static void
+test_one_arena (void)
+{
+  const char *budget = getenv ("GLIBC_TUNABLES");
+  if (budget != NULL && strstr (budget, "trim_overhead=0") != NULL)
+    UNSUPPORTED ("without a budget, nothing goes back");
+  pthread_t t[WAITING];
+  CHECK (mallopt (M_ARENA_MAX, 2 * WAITING) == 1);
+  exchange (10);
+  CHECK (pthread_barrier_init (&barrier, NULL, WAITING + 1) == 0);
+  for (int i = 0; i < WAITING; i++)
+    CHECK (pthread_create (&t[i], NULL, wait_with_arena,
+			   i == WAITING / 2 ? t : NULL) == 0);
+  pthread_barrier_wait (&barrier);
+  size_t before = resident ();
+  /* Not the last one, so that they are not at the end of the heap.  */
+  for (int i = 0; i < BLOCKS - 1; i++)
+    free (large[i]);
+  /* To release 2 MiB takes 1 ms, so that it can do so each 100 ms.  */
+  cost = 1;
+  for (int i = 0; i < 8; i++)
+    {
+      clock_ms += 10000;
+      for (int j = 0; j < 30; j++)
+	{
+	  clock_ms++;
+	  exchange (4);
+	}
+    }
+  for (int i = 0; i < 6000; i++)
+    {
+      clock_ms++;
+      exchange (4);
+    }
+  cost = 0;
+  size_t after = resident ();
+  if (after + (size_t) BLOCKS * LARGE * 3 / 4 > before)
+    FAIL ("%zu bytes are resident before and %zu after", before, after);
+  pthread_barrier_wait (&barrier);
+  for (int i = 0; i < WAITING; i++)
+    CHECK (pthread_join (t[i], NULL) == 0);
 }
 
 /* Threads that share large blocks take their slabs from the arena of one of
@@ -769,7 +846,7 @@ static const struct { const char *name; void (*test) (void); } tests[]
   = { T (keep), T (trim), T (wait), T (half), T (other_size),
       T (budget), T (rest), T (step), T (going), T (own), T (own_packs),
       T (room), T (parts), T (idle_slab),
-      T (shared_end),
+      T (one_arena), T (shared_end),
       T (no_part), T (dlopen), T (no_part_again), T (dlopen_again) };
 enum { TESTS = sizeof tests / sizeof tests[0], AGAIN = 2 };
 
