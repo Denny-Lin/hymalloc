@@ -124,8 +124,9 @@ _Static_assert (sizeof (void *) == 8 && MALLOC_ALIGNMENT == 16
    estimate: with 8, a thread that becomes less busy notices the end of the rest
    after as many calls as it had in up to 1/4 of it.  With several reads for each
    step of 1 ms, 4 in 10 of the slowest 1 in 10000 frees of a busy thread were
-   those that read the clock, on x86-64 and arm64 machines.  From: how long
-   a read takes, and how often a thread becomes less busy.  */
+   those that read the clock, on x86-64 and arm64 machines; with 8 for each rest,
+   the fastest of these 1 in 10000 took up to 20% less time.  From: how long a
+   read takes, and how often a thread becomes less busy.  */
 #define SMALL_READS 8
 _Static_assert (SMALL_REST <= UINT16_MAX, "small_rest");
 

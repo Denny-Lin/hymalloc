@@ -353,7 +353,11 @@ test_rest (void)
       if (precise == 0)
 	FAIL ("no look in %d ms", STEPS / 2);
       /* Not at the same place each time.  */
-      exchange (round * 5);
+      for (int i = 0; i < round * 5; i++)
+	{
+	  clock_ms += i % BUSY == 0;
+	  exchange (1);
+	}
       int calls = 0;
       for (precise = 0; precise == 0 && calls < 1000; calls++)
 	{
