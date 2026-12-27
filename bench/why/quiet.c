@@ -5,9 +5,9 @@
    becomes quiet?  Each thread allocates 64 MiB of blocks of 16 to 2000 bytes,
    replaces random ones for a second and frees all.  Then all but one wait, and
    that one allocates and frees 300 blocks of 48 bytes RATE times per second.
-   Prints the resident memory in MiB at the peak, when it becomes quiet and at
-   the end, and after how many seconds a half and three quarters of what was
-   resident when it became quiet were gone, or -1.  */
+   Prints the resident memory in MiB at the peak, when it becomes quiet and
+   every 10 s after that.  How much is left at one time says little: an arena
+   can give 100 MiB back a few seconds earlier or later.  */
 
 #include <pthread.h>
 #include <stdint.h>
@@ -96,7 +96,9 @@ main (int argc, char **argv)
   double peak = resident ();
   pthread_barrier_wait (&barrier);
   pthread_barrier_wait (&barrier);
-  double first = resident (), half = -1, most = -1, begin = now (), last = 0;
+  double begin = now ();
+  printf ("%.0f %.0f", peak, resident ());
+  int next = 10;
   struct timespec pause = { 1 / rate, 1000000000L / rate % 1000000000L };
   while (now () - begin < seconds)
     {
@@ -106,19 +108,14 @@ main (int argc, char **argv)
 	  return 1;
       for (int i = 0; i < 300; i++)
 	free (p[i]);
-      double at = now () - begin;
-      if (at - last >= 0.02)
+      if (now () - begin >= next)
 	{
-	  last = at;
-	  double r = resident ();
-	  if (half < 0 && r <= first / 2)
-	    half = at;
-	  if (most < 0 && r <= first / 4)
-	    most = at;
+	  printf (" %.0f", resident ());
+	  next += 10;
 	}
       nanosleep (&pause, NULL);
     }
-  printf ("%.0f %.0f %.0f %.2f %.2f\n", peak, first, resident (), half, most);
+  puts ("");
   pthread_barrier_wait (&barrier);
   for (int i = 0; i < threads; i++)
     pthread_join (t[i], NULL);

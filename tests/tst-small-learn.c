@@ -326,32 +326,57 @@ test_budget (void)
   CHECK_PACKS (N, N / 2, N);
 }
 
+/* How many of the next COUNT blocks of each size come from packs.  All sizes
+   that there are from 144 to 1024.  */
+enum { SIZES = 24 };
+#define SIZE_OF(s) ((size_t) (9 + (s) % 8) << (4 + (s) / 8))
+static int
+sizes_from_packs (int count)
+{
+  int status, fd[2], n = 0;
+  CHECK (pipe (fd) == 0);
+  pid_t pid = fork ();
+  CHECK (pid >= 0);
+  if (pid == 0)
+    {
+      for (int s = 0; s < SIZES; s++)
+	for (int i = 0; i < count; i++)
+	  {
+	    p[i] = xmalloc (SIZE_OF (s));
+	    n += i > 0 && (char *) p[i] != (char *) p[i - 1] + SIZE_OF (s);
+	  }
+      CHECK (write (fd[1], &n, sizeof n) == sizeof n);
+      _exit (0);
+    }
+  CHECK (read (fd[0], &n, sizeof n) == sizeof n);
+  CHECK (waitpid (pid, &status, 0) == pid && status == 0);
+  close (fd[0]);
+  close (fd[1]);
+  return n;
+}
+
 /* A thread soon sees that the packs of many sizes are idle, not only those of
    one with each look.  */
 static void
 test_sizes (void)
 {
-  enum { SIZES = 24, COUNT = 2000 };
+  enum { COUNT = 20 * PACK };
   exchange (10);
   /* The packs of the thread have their turn first.  */
   look (100, 30);
   for (int s = 0; s < SIZES; s++)
     for (int round = 0; round < 3; round++)
       {
-	/* All sizes that there are from 144 to 1024.  */
 	for (int i = 0; i < COUNT; i++)
-	  p[i] = xmalloc ((9 + s % 8) << (4 + s / 8));
+	  p[i] = xmalloc (SIZE_OF (s));
 	free_shuffled (COUNT);
       }
-  look (100, 4);
-  size_t before = mallinfo2 ().ordblks;
-  CHECK (before > SIZES * COUNT * 3 / 4);
-  look (10000, 1);
+  int before = sizes_from_packs (COUNT);
+  look (100, 6);
   go_on ();
-  go_on ();
-  size_t after = mallinfo2 ().ordblks;
-  if (after > before / 2)
-    FAIL ("%zu free blocks before and %zu after", before, after);
+  int after = sizes_from_packs (COUNT);
+  if (before < SIZES * COUNT / 2 || after > before / 2)
+    FAIL ("%d blocks come from packs before and %d after", before, after);
 }
 
 /* A busy thread that has nothing to do looks less and less often, but if it

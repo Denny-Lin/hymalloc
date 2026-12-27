@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       max-parallel: 6  # with the tests at the same time, 10
       matrix:
-        set: [quiet, work]
+        set: [quiet]
         machine: [1, 2]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
@@ -64,11 +64,7 @@ jobs:
           gcc -O2 -Wall -Wextra -Werror -o count bench/why/count.c
       # Uses are remembered for one to two minutes, and nothing goes back before.
       # Two at a time, so that the memory of the machine is enough.
-      - name: The slowest calls
-        if: matrix.set == 'work'
-        run: python3 bench/why/why.py . work now=libhymalloc.so last=last/libhymalloc.so before=before/libhymalloc.so old=old/libhymalloc.so | tee out/why
       - name: Does the new test notice what it is for
-        if: matrix.set == 'work'
         run: |
           make build/tst-small-learn
           for lib in new last; do
@@ -77,20 +73,20 @@ jobs:
               LD_PRELOAD=$PWD/$so build/tst-small-learn $test > out/$test-$lib 2>&1 && echo "$test $lib: passes" || echo "$test $lib: fails: $(cat out/$test-$lib)"
             done
           done | tee out/tests
+      # Each version twice at the same time, to show how much differs by chance.
       - name: Memory that goes back
-        if: matrix.set == 'quiet'
         run: |
           gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o quiet bench/why/quiet.c
-          for pair in "8 1000,8 10" "8 100,16 1000"; do
-            for args in "${pair%,*}" "${pair#*,}"; do
-              for lib in new again last previous before; do
-                case $lib in new|again) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
-                { r=$(LD_PRELOAD=$PWD/$so ./quiet $args 240); echo "$args $lib: $r" >> out/quiet; } &
+          for args in "8 1000" "8 100"; do
+            for lib in new last before; do
+              case $lib in new) so=libhymalloc.so ;; *) so=$lib/libhymalloc.so ;; esac
+              for i in 1 2; do
+                { r=$(LD_PRELOAD=$PWD/$so ./quiet $args 485); echo "$args $lib: $r" >> out/quiet; } &
               done
             done
-            wait
           done
-          echo "threads rate library: MiB at the peak, when quiet, at the end; seconds until a half and three quarters are gone"
+          wait
+          echo "threads rate library: MiB at the peak, when quiet, and every 10 s"
           sort -n out/quiet
       - uses: actions/upload-artifact@v7
         if: always()
