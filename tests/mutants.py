@@ -25,6 +25,10 @@ MUTANTS = {
         '% (*size / 64 / MMAP_STEP) * MMAP_STEP', '* 0'),
     'blocks only differ in whole pages': (
         '#define MMAP_STEP (9 * 64)', '#define MMAP_STEP 4096'),
+    'realloc does not look at the start in the mapping': (
+        'whole != 0 && new_size <= total_size\n', 'whole != 0\n'),
+    'all blocks have places of their own': (
+        ' && mp_.n_mmaps < mp_.n_mmaps_max / 2\n', '\n'),
     'free only knows few starts': (
         '  if (__glibc_unlikely ((block | total_size) & (pagesize - 1)) != 0\n'
         '      || __glibc_unlikely ((mem & MALLOC_ALIGN_MASK) != 0))\n'
@@ -43,9 +47,9 @@ MUTANTS = {
     'half is rounded up too': (
         'rest <= huge / 2))\n    return 0;', 'rest < huge / 2))\n    return 0;'),
     'one huge page is too small': (
-        'size - pagesize < huge ||', 'size - pagesize <= huge ||'),
+        'size - pagesize < huge\n', 'size - pagesize <= huge\n'),
     'less than a huge page is rounded up': (
-        'size - pagesize < huge ||', 'size - pagesize < huge / 2 ||'),
+        'size - pagesize < huge\n', 'size - pagesize < huge / 2\n'),
     'size is not rounded up': (
         '= rest == 0 ? size : size + huge - rest;', '= size;'),
     'the threshold is not learned': (
@@ -73,6 +77,7 @@ def run(name):
     text = Path(FILE).read_text()
     assert text.count(old) == 1, f'{name}: found {text.count(old)} times'
     top = Path('build/mutants') / name.replace(' ', '-')
+    shutil.rmtree(top, ignore_errors=True)
     top.mkdir(parents=True)
     shutil.copytree('src', top / 'src')
     shutil.copy('Makefile', top)
@@ -89,6 +94,7 @@ def run(name):
 missed = 0
 with ThreadPoolExecutor(4) as pool:
     for name, (status, parts) in zip(MUTANTS, pool.map(run, MUTANTS)):
-        print(f'{"noticed" if status else "MISSED"}: {name}: {parts}')
-        missed += status == 0
+        # 77 is "unsupported": it did not look.
+        print(f'{"MISSED" if status in (0, 77) else "noticed"}: {name}: {parts}')
+        missed += status in (0, 77)
 sys.exit(missed != 0)
