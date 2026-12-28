@@ -76,7 +76,7 @@ build/%: tests/%.c tests/test.h
 	$(CC) -O2 -g -Wall -fno-builtin -pthread -o $@ $< $(LDFLAGS)
 
 # Interpose the clock, madvise and mmap only in the tests that need them.
-build/tst-trim-segments build/tst-trim-join build/tst-trim-walk build/tst-small build/tst-small-idle build/tst-small-more build/tst-small-idle-more build/tst-small-learn build/tst-small-limits build/tst-huge-block: override LDFLAGS += -Wl,--export-dynamic
+build/tst-trim-segments build/tst-trim-join build/tst-trim-walk build/tst-line-release build/tst-small build/tst-small-idle build/tst-small-more build/tst-small-idle-more build/tst-small-learn build/tst-small-limits build/tst-huge-block: override LDFLAGS += -Wl,--export-dynamic
 
 # tst-fork-order needs a second library.
 build/libfork-order.so: tests/lib-fork-order.c

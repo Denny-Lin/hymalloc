@@ -1868,6 +1868,9 @@ struct malloc_state
   INTERNAL_SIZE_T line_free;		/* Bytes in the trees.  */
   size_t line_count;			/* Chunks in the trees.  */
   uintptr_t line;
+  /* After a failed release, look below this address before retrying it.
+     A numerical boundary survives the removal or merging of its chunk.  */
+  uintptr_t line_retry_before;
   uintptr_t line_high;			/* End of the highest use of the trees since
 					   LINE_CLOCK.  */
   uintptr_t line_top;			/* End of the highest use of the top chunk
@@ -2533,32 +2536,68 @@ line_find_slab (mstate av, unsigned int pieces)
     }
 }
 
-/* Return the highest chunk with pages to release, or NULL.  */
+/* Return the highest dirty chunk below LIMIT in ROOT, or NULL.  */
 static struct line_node *
-line_find_dirty (mstate av)
+line_dirty_before (struct line_node *root, uintptr_t limit)
 {
-  struct line_node *n = av->line_root[1];
-  if (n == NULL || !n->dirty)
-    n = av->line_root[0];
-  if (n == NULL || !n->dirty)
-    return NULL;
-  struct line_node *parent = NULL;
-  for (;;)
+  struct line_node *n = root, *parent = NULL, *candidate = NULL;
+  struct line_node *candidate_parent = NULL;
+  bool exact = false;
+  while (n != NULL && n->dirty)
     {
       line_check (n, parent);
       parent = n;
-      if (n->child[1] != NULL && n->child[1]->dirty)
-	n = n->child[1];
-      else if (line_node_dirty (n))
-	{
-	  /* What is released is in use otherwise.  */
-	  if (n->released > (uintptr_t) n + chunksize (&n->chunk))
-	    malloc_printerr ("corrupted tree of free chunks");
-	  return n;
-	}
+      if ((uintptr_t) n >= limit)
+        n = n->child[0];
       else
-	n = n->child[0];
+	{
+          if (line_node_dirty (n))
+            {
+              candidate = n;
+              exact = true;
+            }
+          else if (n->child[0] != NULL && n->child[0]->dirty)
+            {
+              candidate = n->child[0];
+              candidate_parent = n;
+              exact = false;
+            }
+          n = n->child[1];
+	}
     }
+  n = candidate;
+  parent = candidate_parent;
+  if (!exact)
+    while (n != NULL)
+      {
+        line_check (n, parent);
+        parent = n;
+        if (n->child[1] != NULL && n->child[1]->dirty)
+          n = n->child[1];
+        else if (line_node_dirty (n))
+          break;
+        else
+          n = n->child[0];
+      }
+  if (n != NULL && n->released > (uintptr_t) n + chunksize (&n->chunk))
+    malloc_printerr ("corrupted tree of free chunks");
+  return n;
+}
+
+/* A failed highest chunk must not starve the lower chunks.  Finish that
+   pass before returning to the top; returning NULL once also lets a cost
+   probe try the top chunk instead of the same failed range again.  */
+static struct line_node *
+line_find_dirty (mstate av)
+{
+  uintptr_t limit = av->line_retry_before != 0
+                    ? av->line_retry_before : UINTPTR_MAX;
+  struct line_node *n = line_dirty_before (av->line_root[1], limit);
+  if (n == NULL)
+    n = line_dirty_before (av->line_root[0], limit);
+  if (n == NULL)
+    av->line_retry_before = 0;
+  return n;
 }
 
 /* Return the lowest chunk of the tree T, or NULL.  */
@@ -2734,7 +2773,13 @@ line_measure (mstate av)
   if (lo >= hi || !line_begin (av, &begin))
     return false;
   lo = line_step (lo, hi);
-  heap_release (av, lo, hi);
+  if (heap_release (av, lo, hi) != 0)
+    {
+      if (n != NULL)
+        av->line_retry_before = (uintptr_t) n;
+      line_pay (av, &begin);
+      return false;
+    }
   for (uintptr_t page = lo; page < hi; page += ps)
     *(volatile char *) page = 0;
   uint64_t spent = line_pay (av, &begin);
@@ -2848,10 +2893,14 @@ line_last_thread (mstate av)
       if (hi < lo + LINE_STEP)
 	continue;
       hi = line_huge_end (n, hi);
-      heap_release (av, lo, hi);
-      av->line_released += n->released - lo;
-      n->released = lo;
-      line_pull_up (n);
+      if (heap_release (av, lo, hi) == 0)
+        {
+          av->line_released += n->released - lo;
+          n->released = lo;
+          line_pull_up (n);
+        }
+      else
+        av->line_retry_before = (uintptr_t) n;
     }
   __set_errno (err);
 }
@@ -2883,6 +2932,7 @@ line_prepare (mstate av)
 	    stop = hi = lo + LINE_STEP;
 	  if (__madvise ((void *) lo, hi - lo, MADV_POPULATE_WRITE) != 0)
 	    {
+	      line_pay (av, &begin);
 	      av->line_back = 0;
 	      return;
 	    }
@@ -3099,14 +3149,26 @@ line_after_free (mstate av)
       uintptr_t hi = ALIGN_DOWN (n->released, GLRO (dl_pagesize));
       if (hi > lo)
 	lo = line_step (lo, hi);
+      /* A retry pass can reach a chunk below the working boundary, or
+         one whose step would cross the retained amount.  Advance past
+         it too, so that the next pass can retry the failed high chunk.
+         It can be eligible again on a later pass.  A call that only
+         waits for its budget keeps its position.  */
+      if (av->line_retry_before != 0
+          && (hi <= lo || hi - lo > resident - keep))
+        av->line_retry_before = (uintptr_t) n;
       if (hi > lo && hi - lo <= resident - keep
 	  && line_begin (av, &begin))
 	{
 	  hi = line_huge_end (n, hi);
-	  heap_release (av, lo, hi);
-	  av->line_released += n->released - lo;
-	  n->released = lo;
-	  line_pull_up (n);
+          if (heap_release (av, lo, hi) == 0)
+            {
+              av->line_released += n->released - lo;
+              n->released = lo;
+              line_pull_up (n);
+            }
+          else
+            av->line_retry_before = (uintptr_t) n;
 	  line_pay (av, &begin);
 	}
     }

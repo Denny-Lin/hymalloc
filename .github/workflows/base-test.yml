@@ -14,6 +14,51 @@ defaults:
     shell: bash  # with pipefail
 
 jobs:
+  release-failure:
+    name: failed release before and after the fix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 5629b26bfd751e693137f13cbf2f0910881ee489
+          path: frozen
+      - name: Build the frozen and corrected libraries
+        run: |
+          make libhymalloc.so build/tst-line-release
+          make -C frozen libhymalloc.so
+      - name: Require the intended failures on the frozen library
+        run: |
+          ulimit -c 0
+          status=0
+          LD_PRELOAD=$PWD/frozen/libhymalloc.so timeout 90 build/tst-line-release partial 10 >before-partial.log 2>&1 || status=$?
+          cat before-partial.log
+          test "$status" -eq 1
+          grep -F 'failed probe touched discarded page' before-partial.log
+          status=0
+          LD_PRELOAD=$PWD/frozen/libhymalloc.so timeout 90 build/tst-line-release failure 10 >before-retry.log 2>&1 || status=$?
+          cat before-retry.log
+          test "$status" -eq 1
+          grep -F 'failed range was not retried:' before-retry.log
+      - name: Require the corrected library to pass at both budgets
+        run: |
+          {
+            for budget in 10 50; do
+              for mode in failure partial mlock thread wrap; do
+                LD_PRELOAD=$PWD/libhymalloc.so timeout 90 build/tst-line-release "$mode" "$budget" || exit "$?"
+                echo "PASS: $mode at budget $budget"
+              done
+            done
+          } 2>&1 | tee after.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: failed-release-proof
+          path: |
+            before-*.log
+            after.log
+
   tests:
     name: tests (${{ matrix.os }}, ${{ matrix.set }})
     strategy:
@@ -47,7 +92,8 @@ jobs:
           status=0
           taskset -c ${{ matrix.cpus }} make -j4 check 2>&1 | tee check.log || status=$?
           python3 tests/check-base.py check.log "$status"
-      # The six old layout tests are still listed until they have been ported.
+      # The six tests of the retired bin policy keep their exact known
+      # layout failures.  Every active-policy test must pass.
       - name: Show all failures and skipped checks
         if: always()
         run: |
