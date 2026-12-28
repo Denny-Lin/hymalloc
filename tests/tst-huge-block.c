@@ -39,7 +39,8 @@ static bool at_end;
 /* For cut_failure, put the start halfway into a huge page so there is
    something to cut off at both ends.  */
 enum { PREFIX = 1, SUFFIX = 2 };
-static unsigned refuse, refused;
+/* These are read and written by callbacks inside the call to malloc.  */
+static volatile unsigned refuse, refused;
 static uintptr_t first, limit;
 
 void *
@@ -102,14 +103,20 @@ munmap (void *addr, size_t len)
   return syscall (SYS_munmap, addr, len);
 }
 
-/* Bytes that the process has mapped.  */
+/* Bytes that the process has mapped.  Keep stdio out of this measurement:
+   its own buffers can create heap space for the block being tested.  */
 static size_t
 mapped_bytes (void)
 {
-  FILE *f = fopen ("/proc/self/statm", "r");
-  size_t v;
-  CHECK (f != NULL && fscanf (f, "%zu", &v) == 1);
-  fclose (f);
+  char buf[128], *end;
+  int fd = open ("/proc/self/statm", O_RDONLY);
+  CHECK (fd >= 0);
+  ssize_t n = read (fd, buf, sizeof buf - 1);
+  CHECK (n > 0);
+  close (fd);
+  buf[n] = '\0';
+  size_t v = strtoul (buf, &end, 10);
+  CHECK (v != 0 && *end == ' ');
   return v * page;
 }
 
@@ -182,31 +189,36 @@ cut_failure (void)
   if (!boundary)
     return;
   size_t n = 2 * huge;
-  mapped_bytes ();
   size_t base = mapped_bytes ();
   for (unsigned ends = PREFIX; ends <= (PREFIX | SUFFIX); ends++)
     for (int grow = 0; grow <= 1; grow++)
       {
-        refused = 0;
-        refuse = ends;
-        errno = 0;
-        unsigned char *p = malloc (n);
-        refuse = 0;
-        CHECK (p != NULL && errno == 0 && refused == ends);
-        CHECK (malloc_usable_size (p) >= n);
-        size_t bytes = mapping (p);
-        CHECK (mapped_bytes () == base + bytes);
-        struct mallinfo2 m = mallinfo2 ();
-        CHECK (m.hblks == 1 && m.hblkhd == bytes);
-        if (grow)
+	refused = 0;
+	refuse = ends;
+	errno = 0;
+	unsigned char *p = malloc (n);
+	int err = errno;
+	refuse = 0;
+	CHECK (p != NULL);
+	if (refused != ends)
+	  FAIL ("wanted failure %u, got %u, %zu mapped blocks", ends, refused,
+		mallinfo2 ().hblks);
+	if (err != 0)
+	  FAIL ("failure %u left errno %d", ends, err);
+	CHECK (malloc_usable_size (p) >= n);
+	size_t bytes = mapping (p);
+	CHECK (mapped_bytes () == base + bytes);
+	struct mallinfo2 m = mallinfo2 ();
+	CHECK (m.hblks == 1 && m.hblkhd == bytes);
+	if (grow)
 	  {
 	    p[0] = p[n - 1] = 1;
 	    p = realloc (p, 3 * huge);
 	    CHECK (p != NULL && p[0] == 1 && p[n - 1] == 1);
 	    CHECK (mapped_bytes () == base + mapping (p));
 	  }
-        free (p);
-        CHECK (mapped_bytes () == base && mallinfo2 ().hblkhd == 0);
+	free (p);
+	CHECK (mapped_bytes () == base && mallinfo2 ().hblkhd == 0);
       }
 }
 
