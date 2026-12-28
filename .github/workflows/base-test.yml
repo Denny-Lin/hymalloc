@@ -44,18 +44,15 @@ jobs:
         run: |
           ulimit -c 0
           make libhymalloc.so
-          taskset -c ${{ matrix.cpus }} make -j4 check 2>&1 | tee check.log || true
-      # These six check an older way to release memory that is off now.  They
-      # have to be changed or removed before a release.  They fail with
-      # status 1; a crash or a timeout is not a known failure.
-      - name: Look for failures other than the known ones
+          status=0
+          taskset -c ${{ matrix.cpus }} make -j4 check 2>&1 | tee check.log || status=$?
+          python3 tests/check-base.py check.log "$status"
+      # The six old layout tests are still listed until they have been ported.
+      - name: Show all failures and skipped checks
         if: always()
         run: |
-          known='tst-trim-(join|overhead|overhead-mlock|resume|segments|walk)'
           { echo '```'; grep -E '^(FAIL|UNSUPPORTED):|^  unsupported:' check.log || true
             grep -E ' passed, .* failed, ' check.log; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
-          grep -qE '^[0-9]+ passed, ' check.log
-          ! grep '^FAIL:' check.log | grep -vE "^FAIL: $known \([a-z]+\) \(status 1\)$"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
