@@ -54,6 +54,7 @@ struct worker
   double seconds;
   unsigned long x;
   int id;
+  long started, ended;
 } __attribute__ ((aligned (128)));
 
 static struct worker w[MAX_THREADS];
@@ -269,8 +270,10 @@ work (void *arg)
     ring[me->id / 2].stop = 0;
   pthread_barrier_wait (&go);
   long t = now ();
+  me->started = t;
   round_of (me, a, &me->m, &me->f, 1000000000);
-  me->seconds = (now () - t) / 1e9;
+  me->ended = now ();
+  me->seconds = (me->ended - t) / 1e9;
   return NULL;
 }
 
@@ -364,12 +367,32 @@ main (int argc, char **argv)
 	return 1;
     }
   double rate = 0;
+  long malloc_count = 0, free_count = 0, first = 0, last = 0;
   for (int i = 0; i < threads; i++)
     {
       if (threads > 1)
 	pthread_join (t[i], NULL);
       if (w[i].m.count != 0)
 	rate += w[i].m.count / w[i].seconds;
+      malloc_count += w[i].m.count;
+      free_count += w[i].f.count;
+      if (i == 0 || w[i].started < first)
+        first = w[i].started;
+      if (w[i].ended > last)
+        last = w[i].ended;
+    }
+  /* The external comparison retains counts and a common wall interval,
+     including consumer drain. The original output remains available. */
+  if (getenv ("BENCH_COUNTS") != NULL)
+    {
+      double elapsed = (last - first) / 1e9;
+      printf ("{\"allocation_rate\":%.9f,\"elapsed_s\":%.9f,"
+              "\"malloc_count\":%ld,\"free_count\":%ld,\"malloc_ns\":[",
+              malloc_count / elapsed, elapsed, malloc_count, free_count);
+      printf ("%.0f,%.0f,%.0f],\"free_ns\":[%.0f,%.0f,%.0f]}\n",
+              quantile (0, 100), quantile (0, 1000), quantile (0, 10000),
+              quantile (1, 100), quantile (1, 1000), quantile (1, 10000));
+      return 0;
     }
   printf ("%.0f", rate);
   for (int f = 0; f < 2; f++)

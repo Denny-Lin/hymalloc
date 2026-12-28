@@ -1,0 +1,7 @@
+{
+  "glibc": {"version": "2.44", "commit": "c3a3a9808ad3ab4a3336836833f83288b672ccbf", "repository": "https://sourceware.org/git/glibc.git"},
+  "google": {"version": "2026-12-28 snapshot", "commit": "f9549571044cb9184e58ab0c4d1c06b2991802d8", "repository": "https://github.com/google/tcmalloc"},
+  "jemalloc": {"version": "5.4.0", "commit": "7a34f18502e7b222724097cdcd499b437d189acc", "repository": "https://github.com/jemalloc/jemalloc"},
+  "mimalloc": {"version": "3.7.3", "commit": "b6d7aea7fb5715860553ed358d8beccab6de7902", "repository": "https://github.com/microsoft/mimalloc"},
+  "benchmarks": {"commit": "79054440fe3de71e812dd53fbdae2d294cc96c67", "repository": "https://github.com/daanx/mimalloc-bench"}
+}

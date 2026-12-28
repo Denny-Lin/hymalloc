@@ -5,9 +5,7 @@
 name: timing
 
 on:
-  push:
-    branches: [base-test]
-    paths: [bench/programs/**, .github/workflows/timing.yml]
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -1,0 +1,13 @@
+# Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+module(name = "hymalloc_google_benchmark", version = "0")
+
+# Match the dependencies declared by the pinned official TCMalloc module.
+bazel_dep(name = "rules_cc", version = "0.2.9")
+bazel_dep(name = "abseil-cpp", version = "20260526.0", repo_name = "com_google_absl")
+bazel_dep(name = "tcmalloc", version = "0")
+
+# build-google.sh copies this client into build-google beside vendor.
+# As a dependency, TCMalloc's dev dependencies and local overrides are ignored.
+local_path_override(module_name = "tcmalloc", path = "../vendor/google")

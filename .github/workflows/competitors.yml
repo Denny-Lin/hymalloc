@@ -1,0 +1,159 @@
+name: competitors
+
+on:
+  push:
+    branches: [base-test]
+    paths: [bench/compare/**, bench/programs/**, .github/workflows/competitors.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build and verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: google/tcmalloc
+          ref: f9549571044cb9184e58ab0c4d1c06b2991802d8
+          path: vendor/google
+      - uses: actions/checkout@v7
+        with:
+          repository: jemalloc/jemalloc
+          ref: 7a34f18502e7b222724097cdcd499b437d189acc
+          path: vendor/jemalloc
+      - uses: actions/checkout@v7
+        with:
+          repository: microsoft/mimalloc
+          ref: b6d7aea7fb5715860553ed358d8beccab6de7902
+          path: vendor/mimalloc
+      - uses: actions/checkout@v7
+        with:
+          repository: daanx/mimalloc-bench
+          ref: 79054440fe3de71e812dd53fbdae2d294cc96c67
+          path: vendor/benchmarks
+      - name: Build prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y autoconf bison gawk libtool cmake ninja-build texinfo
+      - name: Build immutable libraries and validate the real harness
+        run: |
+          ulimit -c 0
+          bash bench/compare/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: competitors-bundle-${{ matrix.os }}
+          path: competitors-bundle.tar.gz
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: competitors-build-check-${{ matrix.os }}
+          path: |
+            build-check
+            bundle/metadata
+            bundle/lib/google-build-metadata
+          retention-days: 90
+
+  measure:
+    needs: build
+    name: measure (${{ matrix.os }}, VM ${{ matrix.machine }})
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        machine: [1, 2, 3, 4, 5]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: competitors-bundle-${{ matrix.os }}
+          path: package
+      - name: Load the fixed bundle and capture the machine
+        env:
+          BENCH_VM: ${{ matrix.machine }}
+        run: |
+          tar xzf package/competitors-bundle.tar.gz
+          mkdir out
+          echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import subprocess
+          machine = {
+              "vm": int(os.environ["BENCH_VM"]),
+              "architecture": platform.machine(),
+              "uname": platform.uname()._asdict(),
+              "lscpu": json.loads(subprocess.check_output(["lscpu", "--json"], text=True)),
+              "meminfo": Path("/proc/meminfo").read_text(),
+              "thp": Path("/sys/kernel/mm/transparent_hugepage/enabled").read_text(),
+              "image_os": os.environ.get("ImageOS", ""),
+              "image_version": os.environ.get("ImageVersion", ""),
+              "run_id": os.environ["GITHUB_RUN_ID"],
+          }
+          Path("out/machine.json").write_text(json.dumps(machine, indent=2) + "\n")
+          PY
+      - name: Recheck providers on this VM before timing
+        run: |
+          ulimit -c 0
+          python3 bench/compare/check.py bundle host-check
+      - name: Twelve balanced paired rounds
+        run: |
+          ulimit -c 0
+          python3 bench/compare/run.py bundle out --rounds 12 --seed 910${{ matrix.machine }}
+      - name: Validate the completed host
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "bench/compare")
+          from report import load_host
+          host = load_host(Path("out"))
+          print("Validated", len(host["index"]), "planned results")
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: competitors-results-${{ matrix.os }}-${{ matrix.machine }}
+          path: |
+            out
+            host-check
+          retention-days: 90
+
+  report:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: competitors-results-*
+          path: all
+      - name: Verify all ten VMs and summarize paired results
+        run: |
+          python3 bench/compare/report.py all report | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: competitors-report
+          path: report
+          if-no-files-found: error
+          retention-days: 90
