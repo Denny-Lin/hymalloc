@@ -58,21 +58,31 @@ arms = [f'current={Path("libhymalloc.so").resolve()}',
 if kind == 'layout':
     # Only change ordinary-page mappings.  Whole-huge-page mappings retain
     # their existing layout, including the header page and failure accounting.
-    front = '  size_t front = ALIGN_UP (place, pagesize), all = front + block;'
     offset = '      *offset += front - place + kept;'
+    # Keep the mapping sizes, and vary only the ordinary page's start.
+    # Alignment-sized lanes are an ABI property, not a CPU-model selection.
+    def phase_variant(name, expression):
+        return variant(name, malloc, [(offset,
+            '      size_t index = place / MMAP_STEP;\n'
+            '      size_t lane = front - place;\n'
+            '      if (whole == 0 && front != 0)\n'
+            f'        lane = {expression};\n'
+            '      *offset += lane + kept;')])
     arms += [
         f'plain={Path("last/libhymalloc.so").resolve()}',
-        variant('page', malloc, [(front,
-            '  if (whole == 0)\n    place %= pagesize;\n' + front)]),
-        variant('line', malloc, [(offset,
-            '      *offset += (whole == 0 ? 0 : front - place) + kept;')]),
-        variant('plain-layout', malloc, [(front,
-            '  if (whole == 0)\n    place = 0;\n' + front)]),
         variant('unpaired', malloc, [(offset,
             '      size_t index = place / MMAP_STEP;\n'
             '      size_t phase = ((index ^ (index >> 1)) * MMAP_STEP) % pagesize;\n'
             '      *offset += (whole == 0 ? (pagesize - phase) % pagesize\n'
             '\t\t\t  : front - place) + kept;')]),
+        phase_variant('address',
+            '(((uintptr_t) mm / pagesize ^ index)\n'
+            '                % (pagesize / MALLOC_ALIGNMENT)) * MALLOC_ALIGNMENT'),
+        phase_variant('aligned-step',
+            '((index ^ (index >> 1))\n'
+            '                * (MMAP_STEP + MALLOC_ALIGNMENT)) % pagesize'),
+        phase_variant('lane',
+            '(front - place + (index & 1) * MALLOC_ALIGNMENT) % pagesize'),
     ]
     loads = [('sum', 4 << 20, 64, 2), ('sum', 4 << 20, 128, 1),
              ('random', 4 << 20, 64, 30), ('random', 4 << 20, 128, 30),
@@ -80,7 +90,10 @@ if kind == 'layout':
              ('random', 8000000, 32, 30), ('triad', 4 << 20, 24, 8),
              ('triad', 4 << 20, 96, 2), ('fixed', 4 << 20, 64, 2),
              ('fixed', 3 * (1 << 20) + (1 << 20) // 10, 64, 2),
-             ('part', 4 << 20, 64, 10)]
+             ('part', 4 << 20, 64, 10),
+             ('sum', 8000000, 32, 2), ('sum', 16 << 20, 32, 1),
+             ('sum', 4 << 20, 8, 16), ('random', 4 << 20, 8, 30),
+             ('sum', 6000000, 32, 3)]
     runner = Path('bench/why/blocks.py').read_text()
     start = runner.index('loads = ')
     end = runner.index('rng = random.Random(seed)')
@@ -98,14 +111,15 @@ if kind == 'layout':
     }, indent=2) + '\n')
     for arm in arms:
         name, lib = arm.split('=', 1)
-        p = subprocess.run(
-            ['./places', str(4 << 20), '64'], check=True, capture_output=True,
-            text=True, env=os.environ | {'LD_PRELOAD': lib,
-                  'HYMALLOC_VERBOSE': '1',
-                  'GLIBC_TUNABLES': 'glibc.malloc.mmap_threshold=131072'})
-        if p.stderr.count('release budget 1.0%') != 1 or 'ERROR: ld.so' in p.stderr:
-            sys.exit(f'{name}: {p.stderr}')
-        (out / f'places-{name}').write_text(p.stdout)
+        for mib in (4, 5):
+            p = subprocess.run(
+                ['./places', str(mib << 20), '64'], check=True, capture_output=True,
+                text=True, env=os.environ | {'LD_PRELOAD': lib,
+                      'HYMALLOC_VERBOSE': '1',
+                      'GLIBC_TUNABLES': 'glibc.malloc.mmap_threshold=131072'})
+            if p.stderr.count('release budget 1.0%') != 1 or 'ERROR: ld.so' in p.stderr:
+                sys.exit(f'{name}: {p.stderr}')
+            (out / f'places-{name}-{mib}M').write_text(p.stdout)
 else:
     # A measured cache-line size, with the ABI alignment as a safe fallback.
     line_state = ('static struct small_kind small_kinds[SMALL_CLASSES];',

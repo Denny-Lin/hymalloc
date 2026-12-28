@@ -50,7 +50,7 @@ jobs:
       # Whole-huge-page cases under "always" are negative controls.
       - name: Large blocks
         run: |
-          python3 bench/why/adapt.py layout 10 84${{ matrix.machine }} out \
+          python3 bench/why/adapt.py layout 10 86${{ matrix.machine }} out \
             > out/build.log 2>&1 || {
               tail -40 out/build.log
               if test -f out/errors; then tail -20 out/errors; fi
@@ -60,42 +60,4 @@ jobs:
         if: always()
         with:
           name: ${{ matrix.set }}-${{ matrix.os }}-${{ matrix.machine }}
-          path: out
-
-  prefetch:
-    name: prefetch, ${{ matrix.os }}, machine ${{ matrix.machine }}
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        machine: [1, 2, 3]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with:
-          ref: v0.3.0
-          path: old
-      - name: Build and record the machine
-        run: |
-          mkdir out bin
-          { lscpu; uname -r; getconf PAGESIZE; } | tee out/machine
-          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
-          make libhymalloc.so build/tst-api build/tst-memalign-perturb build/tst-threads
-          make -C old libhymalloc.so
-          gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o bin/calls bench/programs/calls.c
-      - name: Compare first use and allocation patterns
-        run: |
-          python3 bench/why/adapt.py prefetch 12 85${{ matrix.machine }} out \
-            > out/build.log 2>&1 || {
-              tail -40 out/build.log
-              if test -f out/errors; then tail -20 out/errors; fi
-              exit 1
-            }
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: prefetch-${{ matrix.os }}-${{ matrix.machine }}
           path: out
