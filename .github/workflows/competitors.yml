@@ -50,11 +50,16 @@ jobs:
       - name: Build prerequisites
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y autoconf bison gawk libtool cmake ninja-build texinfo
+          sudo apt-get install -y autoconf bison gawk libtool cmake ninja-build texinfo gdb
       - name: Build immutable libraries and validate the real harness
         run: |
           ulimit -c 0
           bash bench/compare/build.sh
+      - name: Capture a backtrace for a failed content check
+        if: failure()
+        run: |
+          ulimit -c 0
+          python3 bench/compare/diagnose.py build-check
       - uses: actions/upload-artifact@v7
         with:
           name: competitors-bundle-${{ matrix.os }}
