@@ -11,19 +11,24 @@
    sum     get and write COUNT blocks; TIMES times: add up the first word of
 	   each, then the second of each, and so on
    random  the same with words at random places, TIMES million in all
+   triad   get and write COUNT blocks, in groups of three.  TIMES times,
+	   add two arrays into the third, then move to the next group
 
-   Prints the seconds of what is done TIMES times, the KiB in memory at most,
-   the page faults, and the KiB in huge pages while there are COUNT blocks, or a
-   negative number if that was not looked at.
+   Prints the seconds of what is done TIMES times, peak resident KiB of this
+   executable, minor faults of the process (including setup), and anonymous
+   huge and total anonymous KiB the first time COUNT blocks are held.
+   A negative number means the snapshot is unavailable.
    Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
    SPDX-License-Identifier: LGPL-2.1-or-later  */
 
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
 
 static uint64_t *block[1024];
 static volatile uint64_t result;
@@ -32,7 +37,8 @@ static double
 now (void)
 {
   struct timespec t;
-  clock_gettime (CLOCK_MONOTONIC, &t);
+  if (clock_gettime (CLOCK_MONOTONIC, &t) != 0)
+    abort ();
   return t.tv_sec + t.tv_nsec / 1e9;
 }
 
@@ -46,19 +52,47 @@ get (size_t bytes, size_t written, int count)
 	abort ();
       memset (block[i], i + 1, written);
     }
+  /* The write matters even when the next operation is free.  */
+  __asm__ volatile ("" ::: "memory");
+}
+
+/* Allow the compiler to use vector operations without an alias check.  */
+static void
+add (uint64_t *restrict a, const uint64_t *restrict b,
+     const uint64_t *restrict c, size_t words)
+{
+  for (size_t w = 0; w < words; w++)
+    a[w] = b[w] + c[w];
+}
+
+/* Avoid allocating stream buffers while looking at the heap.  */
+static void
+snapshot (const char *path, char *buf, size_t size)
+{
+  int fd = open (path, O_RDONLY);
+  if (fd >= 0)
+    {
+      ssize_t n;
+      while (size > 1 && (n = read (fd, buf, size - 1)) > 0)
+	{
+	  buf += n;
+	  size -= n;
+	}
+      close (fd);
+    }
+  *buf = '\0';
 }
 
 static long
-huge_kb (void)
+kb (const char *buf, const char *field)
 {
-  long kb = -1;
-  char line[256];
-  FILE *f = fopen ("/proc/self/smaps_rollup", "r");
-  while (f != NULL && fgets (line, sizeof line, f) != NULL)
-    sscanf (line, "AnonHugePages: %ld", &kb);
-  if (f != NULL)
-    fclose (f);
-  return kb;
+  const char *p = strstr (buf, field);
+  if (p == NULL)
+    return -1;
+  p += strlen (field);
+  char *end;
+  long value = strtol (p, &end, 10);
+  return end != p && strncmp (end, " kB", 3) == 0 ? value : -1;
 }
 
 int
@@ -68,10 +102,13 @@ main (int argc, char **argv)
     return 2;
   size_t bytes = strtoull (argv[2], NULL, 10), words = bytes / 8;
   int count = atoi (argv[3]), times = atoi (argv[4]);
-  if (count < 1 || count > 1024)
+  int triad = strcmp (argv[1], "triad") == 0;
+  if (count < 1 || count > 1024 || times < 1 || words == 0
+      || (triad && count % 3 != 0)
+      || (strcmp (argv[1], "part") == 0 && bytes < 100000))
     return 2;
   uint64_t sum = 0;
-  long huge = -1;
+  char memory[4096] = "";
   double start = now ();
   if (strcmp (argv[1], "grow") == 0)
     for (int t = 0; t < times; t++)
@@ -81,9 +118,14 @@ main (int argc, char **argv)
 	for (int i = 0; p != NULL && i < count; i++)
 	  {
 	    size_t more = size / 4;
+	    if (size > SIZE_MAX - more)
+	      return 2;
 	    p = realloc (p, size + more);
 	    if (p != NULL)
-	      memset (p + size, i + 1, more);
+	      {
+		memset (p + size, i + 1, more);
+		__asm__ volatile ("" ::: "memory");
+	      }
 	    size += more;
 	  }
 	if (p == NULL)
@@ -99,7 +141,7 @@ main (int argc, char **argv)
 	if (t == 0)
 	  {
 	    double before = now ();
-	    huge = huge_kb ();
+	    snapshot ("/proc/self/smaps_rollup", memory, sizeof memory);
 	    start += now () - before;
 	  }
 	for (int i = 0; i < count; i++)
@@ -108,14 +150,22 @@ main (int argc, char **argv)
   else
     {
       get (bytes, bytes, count);
-      huge = huge_kb ();
+      snapshot ("/proc/self/smaps_rollup", memory, sizeof memory);
       start = now ();
       if (strcmp (argv[1], "sum") == 0)
 	for (int t = 0; t < times; t++)
 	  for (size_t w = 0; w < words; w++)
 	    for (int i = 0; i < count; i++)
 	      sum += block[i][w];
-      else
+      else if (triad)
+	for (int t = 0; t < times; t++)
+	  {
+	    for (int i = 0; i < count; i += 3)
+	      add (block[i], block[i + 1], block[i + 2], words);
+	    /* Force the stores on every pass, even when inputs repeat.  */
+	    __asm__ volatile ("" ::: "memory");
+	  }
+      else if (strcmp (argv[1], "random") == 0)
 	{
 	  uint32_t x = 1;
 	  for (long n = times * 1000000L / count; n > 0; n--)
@@ -126,11 +176,28 @@ main (int argc, char **argv)
 		sum += block[i][w];
 	    }
 	}
+      else
+	return 2;
     }
   double seconds = now () - start;
   result = sum;
   struct rusage u;
-  getrusage (RUSAGE_SELF, &u);
-  printf ("%.6f %ld %ld %ld\n", seconds, u.ru_maxrss, u.ru_minflt, huge);
+  if (getrusage (RUSAGE_SELF, &u) != 0 || seconds <= 0)
+    return 1;
+  if (triad)
+    for (int i = 0; i < count; i += 3)
+      {
+	uint64_t b = (unsigned char) (i + 2) * UINT64_C (0x0101010101010101);
+	uint64_t c = (unsigned char) (i + 3) * UINT64_C (0x0101010101010101);
+	for (size_t w = 0; w < words; w++)
+	  if (block[i][w] != b + c)
+	    return 1;
+      }
+  /* ru_maxrss can include the Python launcher before exec.  VmHWM
+     belongs to the current address space.  */
+  char status[4096];
+  snapshot ("/proc/self/status", status, sizeof status);
+  printf ("%.6f %ld %ld %ld %ld\n", seconds, kb (status, "\nVmHWM:"),
+	  u.ru_minflt, kb (memory, "\nAnonHugePages:"), kb (memory, "\nAnonymous:"));
   return 0;
 }

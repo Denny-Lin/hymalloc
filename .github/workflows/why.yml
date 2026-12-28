@@ -25,7 +25,6 @@ jobs:
         machine: [1, 2, 3, 4]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         exclude:  # the processors differ more on x86-64
-          - {os: ubuntu-24.04-arm, machine: 2}
           - {os: ubuntu-24.04-arm, machine: 3}
           - {os: ubuntu-24.04-arm, machine: 4}
     runs-on: ${{ matrix.os }}
@@ -49,7 +48,7 @@ jobs:
       # "same" is the same version as "last": what differs between them is noise.
       - name: Large blocks
         run: |
-          python3 bench/why/blocks.py ./blocks 10 82${{ matrix.machine }} \
+          python3 bench/why/blocks.py ./blocks 10 83${{ matrix.machine }} \
             new=libhymalloc.so last=last/libhymalloc.so same=same.so \
             > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
       - uses: actions/upload-artifact@v7
