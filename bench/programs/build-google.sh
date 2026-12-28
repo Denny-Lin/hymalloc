@@ -57,7 +57,12 @@ bazel() {
 # Keep the official C++ dialect and frame pointers for allocation profiling.
 # PIC applies to the full dependency graph, not just the small probe wrapper.
 options=(-c opt --jobs="$(nproc)" --cxxopt=-std=c++17 --copt=-fPIC
-         --copt=-fno-omit-frame-pointer --lockfile_mode=update)
+         --copt=-fno-omit-frame-pointer
+         # This fixed upstream snapshot emits alias attribute warnings with
+         # GCC 13. Keep them visible without promoting them to errors. These
+         # options change diagnostic severity, not optimization or code.
+         --cxxopt=-Wno-error=attributes --cxxopt=-Wno-error=missing-attributes
+         --lockfile_mode=update)
 {
   printf 'source_repository=https://github.com/google/tcmalloc\n'
   printf 'source_revision=%s\n' "$actual_revision"
