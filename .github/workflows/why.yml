@@ -15,38 +15,38 @@ defaults:
     shell: bash  # with pipefail
 
 jobs:
-  why:
-    name: ${{ matrix.set }}, ${{ matrix.os }}, machine ${{ matrix.machine }}
+  applications:
+    name: applications, arm64, machine ${{ matrix.machine }}
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 3
       matrix:
-        set: [always, madvise]
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        machine: [1, 2, 3, 4]
-        exclude:
-          - {os: ubuntu-24.04-arm, machine: 3}
-          - {os: ubuntu-24.04-arm, machine: 4}
-    runs-on: ${{ matrix.os }}
+        machine: [1, 2, 3]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
-          ref: 265ee0cc4c4b7c47f43e7ec5d2bcc53bb25bd99e
-          path: last
+          ref: v0.3.0
+          path: old
+      - uses: actions/checkout@v7
+        with:
+          repository: daanx/mimalloc-bench
+          ref: 79054440fe3de71e812dd53fbdae2d294cc96c67
+          path: mimalloc-bench
       - name: Build and record the machine
         run: |
           mkdir out
           { lscpu; uname -r; getconf PAGESIZE; } | tee out/machine
-          echo ${{ matrix.set }} | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          getconf LEVEL1_DCACHE_LINESIZE >> out/machine 2>&1 || true
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
           make libhymalloc.so build/tst-api build/tst-memalign-perturb build/tst-threads
-          make -C last libhymalloc.so
-          gcc -O2 -Wall -Wextra -Werror -o blocks bench/why/blocks.c
-          gcc -O2 -Wall -Wextra -Werror -fno-builtin -o places bench/why/places.c
-      - name: Compare independent page-placement cycles
+          make -C old libhymalloc.so
+          sh bench/programs/build.sh mimalloc-bench/bench bin
+      - name: Check other allocation patterns
         run: |
-          python3 bench/why/adapt.py cycle 10 89${{ matrix.machine }} out \
+          python3 bench/why/adapt.py apps 6 90${{ matrix.machine }} out \
             > out/build.log 2>&1 || {
               tail -40 out/build.log
               if test -f out/errors; then tail -20 out/errors; fi
@@ -55,5 +55,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: cycle-${{ matrix.set }}-${{ matrix.os }}-${{ matrix.machine }}
+          name: applications-arm64-${{ matrix.machine }}
           path: out

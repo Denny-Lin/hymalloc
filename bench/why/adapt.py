@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""adapt.py layout|counters|cycle|prefetch|target ROUNDS SEED OUT
+"""adapt.py layout|counters|cycle|prefetch|target|apps ROUNDS SEED OUT
 
 Build temporary, independently changed copies to identify the causes of
 the random-read and first-use costs.  None is a selected product policy.
@@ -17,8 +17,8 @@ import sys
 
 kind, rounds, seed, output = sys.argv[1:5]
 rounds, seed = int(rounds), int(seed)
-if kind not in ('layout', 'counters', 'cycle', 'prefetch', 'target') or rounds <= 0 or rounds % 2:
-    sys.exit('need layout, counters, cycle, prefetch or target, and positive even rounds')
+if kind not in ('layout', 'counters', 'cycle', 'prefetch', 'target', 'apps') or rounds <= 0 or rounds % 2:
+    sys.exit('need layout, counters, cycle, prefetch, target or apps, and positive even rounds')
 out = Path(output).resolve()
 out.mkdir(parents=True, exist_ok=True)
 work = Path('build/adapt') / kind
@@ -215,7 +215,7 @@ else:
         f'old={Path("old/libhymalloc.so").resolve()}',
         variant('no-prefetch', small, [(first, '')]),
     ]
-    if kind == 'prefetch':
+    if kind in ('prefetch', 'apps'):
         arms.append(variant('wide', small, [line_state, line_init, (first, wide)]))
     else:
         # A single prefetch, as in current.  An integer address also permits
@@ -241,10 +241,21 @@ else:
     script.write_text(runner)
     binary = './bin'
 
+if kind == 'apps':
+    # Test the promising ARM prefetch against programs with other access
+    # patterns before considering an architecture-specific implementation.
+    arms = [a for a in arms if a.split('=', 1)[0] in ('current', 'same', 'wide')]
+
 with (out / 'libraries').open('w') as f:
     for arm in arms:
         name, lib = arm.split('=', 1)
         f.write(f'{name},{hashlib.sha256(Path(lib).read_bytes()).hexdigest()}\n')
 with (out / 'output').open('w') as o, (out / 'errors').open('w') as e:
-    subprocess.run([sys.executable, str(script), binary, str(rounds),
-                    str(seed), *arms], check=True, stdout=o, stderr=e)
+    if kind == 'apps':
+        command = [sys.executable, 'bench/programs/run.py',
+                   'mimalloc-bench/bench', 'bin', str(rounds), str(seed), '4', *arms]
+        env = os.environ | {'TESTS': 'larsonN,alloc-test1,alloc-testN,mstressN,rptestN'}
+    else:
+        command = [sys.executable, str(script), binary, str(rounds), str(seed), *arms]
+        env = os.environ
+    subprocess.run(command, check=True, stdout=o, stderr=e, env=env)
