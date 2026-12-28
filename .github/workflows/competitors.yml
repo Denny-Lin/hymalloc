@@ -51,6 +51,32 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y autoconf bison gawk libtool cmake ninja-build texinfo gdb
+      - name: Capture the runner rseq configuration
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import platform
+          import subprocess
+          out = Path("kernel-state")
+          out.mkdir()
+          state = {"uname": platform.uname()._asdict()}
+          for key, argv in (
+              ("config", ["sudo", "cat", "/boot/config-" + platform.release()]),
+              ("cmdline", ["cat", "/proc/cmdline"]),
+              ("rseq_debug", ["sudo", "cat", "/sys/kernel/debug/rseq/debug"]),
+          ):
+              result = subprocess.run(argv, text=True, capture_output=True, timeout=10)
+              state[key] = {"status": result.returncode, "stdout": result.stdout,
+                            "stderr": result.stderr}
+          (out / "state.json").write_text(json.dumps(state, indent=2) + "\n")
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: competitors-kernel-${{ matrix.os }}
+          path: kernel-state
+          if-no-files-found: error
+          retention-days: 90
       - name: Build immutable libraries and validate the real harness
         run: |
           ulimit -c 0

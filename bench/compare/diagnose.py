@@ -30,11 +30,16 @@ def main():
                    "-ex", "set debuginfod enabled off",
                    "-ex", "set disable-randomization off",
                    "-ex", "set startup-with-shell off"]
+        runtime = Path(argv[0]).parent
+        command += ["-ex", "add-auto-load-safe-path " + str(runtime / "libthread_db.so.1"),
+                    "-ex", "set libthread-db-search-path " + str(runtime),
+                    "-ex", "set $bench_program_path = " + json.dumps(argv[4])]
         for key, value in record["environment"].items():
             if "\n" in key + value or "\r" in key + value:
                 raise ValueError("invalid diagnostic environment")
             command += ["-ex", f"set environment {key} {value}"]
         command += ["-ex", "run", "-ex", "p $_siginfo",
+                    "-ex", "source " + str(Path(__file__).with_name("rseq_gdb.py").resolve()),
                     "-ex", "info registers", "-ex", "x/12i $pc-16",
                     "-ex", "info sharedlibrary", "-ex", "info proc mappings",
                     "-ex", "thread apply all bt full",
