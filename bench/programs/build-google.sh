@@ -16,8 +16,15 @@ fi
 client=$(cd "$(dirname "${BASH_SOURCE[0]}")/google" && pwd)
 root=$PWD
 vendor=$root/vendor/google
-work=$root/build-google
 tools=$root/build-tools
+compiler_version=$("${CC:-cc}" --version)
+work=$root/build-google
+bazel_root=$tools/bazel-user-root
+if [[ "$compiler_version" == *clang* ]]; then
+  # Keep native toolchains in separate workspaces and repository caches.
+  work=$root/build-google-clang
+  bazel_root=$tools/bazel-user-root-clang
+fi
 revision=f9549571044cb9184e58ab0c4d1c06b2991802d8
 bazel_version=9.4.0
 bazelisk_version=v1.31.0
@@ -51,19 +58,22 @@ bazel() {
   # Batch mode leaves no Bazel server running during the measurements.
   # Bazel 9 requires its repository contents cache outside the main module.
   "$tools/bazelisk" --batch --ignore_all_rc_files \
-    --output_user_root="$tools/bazel-user-root" "$@"
+    --output_user_root="$bazel_root" "$@"
 }
 
 # Keep the official C++ dialect and frame pointers for allocation profiling.
 # PIC applies to the full dependency graph, not just the small probe wrapper.
 options=(-c opt --jobs="$(nproc)" --cxxopt=-std=c++17 --copt=-fPIC
          --copt=-fno-omit-frame-pointer
-         # This fixed snapshot emits alias and raw-storage warnings with
-         # GCC 13. Keep them visible without promoting them to errors. These
-         # options change diagnostic severity, not optimization or code.
-         --cxxopt=-Wno-error=attributes --cxxopt=-Wno-error=missing-attributes
-         --cxxopt=-Wno-error=class-memaccess
-         --lockfile_mode=update)
+         # Driver verbosity records the actual linker command without
+         # changing the allocator's code or runtime settings.
+         --linkopt=-v --lockfile_mode=update)
+if [[ "$compiler_version" != *clang* ]]; then
+  # This snapshot emits these GCC 13 warnings. Keep them visible without
+  # promoting them to errors; Clang does not recognize all of these classes.
+  options+=(--cxxopt=-Wno-error=attributes --cxxopt=-Wno-error=missing-attributes
+            --cxxopt=-Wno-error=class-memaccess)
+fi
 {
   printf 'source_repository=https://github.com/google/tcmalloc\n'
   printf 'source_revision=%s\n' "$actual_revision"
@@ -79,6 +89,14 @@ options=(-c opt --jobs="$(nproc)" --cxxopt=-std=c++17 --copt=-fPIC
   printf '\nNative C++ compiler: %s\n' "${CXX:-c++}"
   "${CXX:-c++}" --version
 } > "$metadata/compiler-versions.txt" 2>&1
+{
+  for linker in ld ld.bfd ld.gold ld.lld; do
+    if command -v "$linker" >/dev/null 2>&1; then
+      printf '\nLinker: %s\n' "$(command -v "$linker")"
+      "$linker" --version
+    fi
+  done
+} > "$metadata/installed-linkers.txt" 2>&1
 bazel version 2>&1 | tee "$metadata/bazel-version.txt"
 bazel build "${options[@]}" --verbose_failures //:libgoogle_tcmalloc.so \
   2>&1 | tee "$metadata/build.log"
@@ -89,8 +107,16 @@ bazel aquery "${options[@]}" --output=jsonproto --noinclude_artifacts \
   --include_param_files \
   'mnemonic("CppCompile", deps(//:libgoogle_tcmalloc.so))' \
   > "$metadata/compiler-actions.json"
+bazel aquery "${options[@]}" --output=jsonproto --noinclude_artifacts \
+  --include_param_files \
+  'mnemonic("CppLink", deps(//:libgoogle_tcmalloc.so))' \
+  > "$metadata/linker-actions.json"
 test -s MODULE.bazel.lock
 cp MODULE.bazel MODULE.bazel.lock BUILD.bazel probe.cc "$metadata/"
 cp bazel-bin/libgoogle_tcmalloc.so "$lib/libgoogle_tcmalloc.so"
 sha256sum "$lib/libgoogle_tcmalloc.so" > "$metadata/library.sha256"
+readelf -SW "$lib/libgoogle_tcmalloc.so" > "$metadata/library.sections"
+readelf -rW "$lib/libgoogle_tcmalloc.so" > "$metadata/library.relocations"
+readelf -sW "$lib/libgoogle_tcmalloc.so" > "$metadata/library.symbols"
+objdump -drwC "$lib/libgoogle_tcmalloc.so" > "$metadata/library.disassembly"
 printf 'Built %s\n' "$lib/libgoogle_tcmalloc.so"

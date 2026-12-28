@@ -97,7 +97,10 @@ cp -L build-mimalloc/libmimalloc.so "$bundle/lib/libmimalloc.so"
 cp build-mimalloc/CMakeCache.txt "$metadata/mimalloc-CMakeCache.txt"
 cp vendor/mimalloc/LICENSE "$bundle/licenses/mimalloc"
 
-bash bench/programs/build-google.sh "$bundle/lib"
+# Keep the native GCC shared build for diagnosing its ARM rseq failure.
+# Only the separately validated Clang build goes into the measured bundle.
+CC=gcc CXX=g++ bash bench/programs/build-google.sh "$root/build-check/google-gcc"
+CC=clang-18 CXX=clang++-18 bash bench/programs/build-google.sh "$bundle/lib"
 cp vendor/google/LICENSE "$bundle/licenses/google-TCMalloc"
 sh bench/programs/build.sh vendor/benchmarks/bench "$bundle/bin"
 cp vendor/benchmarks/bench/espresso/largest.espresso "$bundle/input/"
