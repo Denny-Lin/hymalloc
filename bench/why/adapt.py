@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""adapt.py layout|prefetch ROUNDS SEED OUT
+"""adapt.py layout|prefetch|target ROUNDS SEED OUT
 
 Build temporary, independently changed copies to identify the causes of
 the random-read and first-use costs.  None is a selected product policy.
@@ -17,8 +17,8 @@ import sys
 
 kind, rounds, seed, output = sys.argv[1:5]
 rounds, seed = int(rounds), int(seed)
-if kind not in ('layout', 'prefetch') or rounds <= 0 or rounds % 2:
-    sys.exit('need layout or prefetch, and positive even rounds')
+if kind not in ('layout', 'prefetch', 'target') or rounds <= 0 or rounds % 2:
+    sys.exit('need layout, prefetch or target, and positive even rounds')
 out = Path(output).resolve()
 out.mkdir(parents=True, exist_ok=True)
 work = Path('build/adapt') / kind
@@ -149,8 +149,18 @@ else:
     arms += [
         f'old={Path("old/libhymalloc.so").resolve()}',
         variant('no-prefetch', small, [(first, '')]),
-        variant('wide', small, [line_state, line_init, (first, wide)]),
-        variant('donor', small, [
+    ]
+    if kind == 'prefetch':
+        arms.append(variant('wide', small, [line_state, line_init, (first, wide)]))
+    else:
+        # A single prefetch, as in current.  An integer address also permits
+        # the empty pack's NULL sentinel without NULL pointer arithmetic.
+        for name, position in [('last', 'size - 1'), ('middle', 'size / 2')]:
+            arms.append(variant(name, small, [(first,
+                '  size_t size = small_kinds[class].size;\n'
+                '  uintptr_t target = (uintptr_t) top[-1] + ' + position + ';\n'
+                '  __builtin_prefetch ((void *) target, 1);')]))
+    arms += [variant('donor', small, [
             ('static __thread uint8_t small_refills[SMALL_CLASSES] attribute_tls_model_ie;',
              'static __thread uint8_t small_refills[SMALL_CLASSES] attribute_tls_model_ie;\n'
              'static __thread unsigned int small_donor[SMALL_CLASSES] attribute_tls_model_ie;'),
