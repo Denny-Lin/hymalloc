@@ -60,4 +60,3 @@ accepts the glibc malloc tunables `top_pad`, `perturb`, `mmap_threshold`,
 `trim_threshold`, `mmap_max`, `arena_max`, `arena_test`, `tcache_max`,
 `tcache_count` and `hugetlb`, plus the environment aliases for the first
 seven. `MALLOC_CHECK_` and `glibc.malloc.check` are unsupported.
-

@@ -46,4 +46,3 @@ This document describes the released v0.3.0 allocator.
 release changes. `src/compat` and `src/hymalloc.c` let it run as a
 separate library. The [glibc branch](https://github.com/Denny-Lin/hymalloc/tree/glibc)
 tracks the integration work separately.
-
