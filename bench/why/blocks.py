@@ -67,6 +67,10 @@ for r in range(1, rounds + 1):
             if int(rss) <= 0 or (kind != 'grow' and min(int(anon), int(huge)) < 0):
                 sys.exit(f'{load}: missing memory reading for {name}')
             test = f'{kind} {size / M:.3g}M*{count}'
+            for line in p.stderr.splitlines():
+                if line.startswith('counter,'):
+                    print(f'counter,{r},{test},{name},{line[8:]}',
+                          file=sys.stderr, flush=True)
             print(r, test, name, seconds, *data, sep=',', flush=True)
             more.setdefault((test, name), []).append(data)
 if len(more) != len(loads) * len(arms):

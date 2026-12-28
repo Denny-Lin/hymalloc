@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""adapt.py layout|prefetch|target ROUNDS SEED OUT
+"""adapt.py layout|counters|prefetch|target ROUNDS SEED OUT
 
 Build temporary, independently changed copies to identify the causes of
 the random-read and first-use costs.  None is a selected product policy.
@@ -17,8 +17,8 @@ import sys
 
 kind, rounds, seed, output = sys.argv[1:5]
 rounds, seed = int(rounds), int(seed)
-if kind not in ('layout', 'prefetch', 'target') or rounds <= 0 or rounds % 2:
-    sys.exit('need layout, prefetch or target, and positive even rounds')
+if kind not in ('layout', 'counters', 'prefetch', 'target') or rounds <= 0 or rounds % 2:
+    sys.exit('need layout, counters, prefetch or target, and positive even rounds')
 out = Path(output).resolve()
 out.mkdir(parents=True, exist_ok=True)
 work = Path('build/adapt') / kind
@@ -55,7 +55,7 @@ def variant(name, file, changes):
 
 arms = [f'current={Path("libhymalloc.so").resolve()}',
         f'same={Path("libhymalloc.so").resolve()}']
-if kind == 'layout':
+if kind in ('layout', 'counters'):
     # Only change ordinary-page mappings.  Whole-huge-page mappings retain
     # their existing layout, including the header page and failure accounting.
     offset = '      *offset += front - place + kept;'
@@ -75,6 +75,39 @@ if kind == 'layout':
             '      size_t phase = ((index ^ (index >> 1)) * MMAP_STEP) % pagesize;\n'
             '      *offset += (whole == 0 ? (pagesize - phase) % pagesize\n'
             '\t\t\t  : front - place) + kept;')]),
+    ]
+    if kind == 'counters':
+        arms += [
+            phase_variant('mapped-page',
+                '(((uintptr_t) mm / pagesize) * MMAP_STEP) % pagesize'),
+            phase_variant('mixed-page',
+                '((((uintptr_t) mm / pagesize) ^ index) * MMAP_STEP) % pagesize'),
+        ]
+        signature = ('mmap_place (size_t *size, size_t *offset, size_t pagesize, size_t whole)',
+                     'mmap_place (size_t *size, size_t *offset, size_t pagesize, size_t whole,\n'
+                     '            size_t need)')
+        call = ('mmap_place (&size, &padding, pagesize, whole);',
+                'mmap_place (&size, &padding, pagesize, whole,\n'
+                '                       nb + padding + CHUNK_HDR_SZ);')
+        extent = ('  size_t front = ALIGN_UP (place, pagesize), all = front + block;',
+                  '  size_t lane = ALIGN_UP (place, pagesize) - place;\n'
+                  '  size_t front = ALIGN_UP (place, pagesize);\n'
+                  '  if (whole == 0)\n'
+                  '    {\n'
+                  '      size_t room = ALIGN_DOWN (block - need, MALLOC_ALIGNMENT);\n'
+                  '      lane %= room + MALLOC_ALIGNMENT;\n'
+                  '      front = 0;\n'
+                  '    }\n'
+                  '  size_t all = front + block;')
+        arms.append(variant('slack', malloc, [
+            signature, call, extent, (offset, '      *offset += lane + kept;')]))
+        for arm in arms:
+            name, lib = arm.split('=', 1)
+            subprocess.run(['./slack', name], check=True, timeout=120,
+                env=os.environ | {'LD_PRELOAD': lib,
+                    'GLIBC_TUNABLES': 'glibc.malloc.mmap_threshold=131072'})
+    else:
+        arms += [
         phase_variant('address',
             '(((uintptr_t) mm / pagesize ^ index)\n'
             '                % (pagesize / MALLOC_ALIGNMENT)) * MALLOC_ALIGNMENT'),
@@ -83,7 +116,7 @@ if kind == 'layout':
             '                * (MMAP_STEP + MALLOC_ALIGNMENT)) % pagesize'),
         phase_variant('lane',
             '(front - place + (index & 1) * MALLOC_ALIGNMENT) % pagesize'),
-    ]
+        ]
     loads = [('sum', 4 << 20, 64, 2), ('sum', 4 << 20, 128, 1),
              ('random', 4 << 20, 64, 30), ('random', 4 << 20, 128, 30),
              ('sum', 5 << 20, 32, 3), ('random', 5 << 20, 32, 30),
@@ -94,6 +127,11 @@ if kind == 'layout':
              ('sum', 8000000, 32, 2), ('sum', 16 << 20, 32, 1),
              ('sum', 4 << 20, 8, 16), ('random', 4 << 20, 8, 30),
              ('sum', 6000000, 32, 3)]
+    if kind == 'counters':
+        loads = [('sum', 4 << 20, 64, 2), ('sum', 4 << 20, 128, 1),
+                 ('random', 4 << 20, 64, 30), ('random', 4 << 20, 128, 30),
+                 ('sum', 5 << 20, 32, 3), ('sum', 6000000, 32, 3),
+                 ('sum', 8000000, 32, 2), ('random', 8000000, 32, 30)]
     runner = Path('bench/why/blocks.py').read_text()
     start = runner.index('loads = ')
     end = runner.index('rng = random.Random(seed)')

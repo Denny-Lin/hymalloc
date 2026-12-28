@@ -15,33 +15,38 @@ defaults:
     shell: bash  # with pipefail
 
 jobs:
-  prefetch:
-    name: target, ${{ matrix.os }}, machine ${{ matrix.machine }}
+  why:
+    name: counters, ${{ matrix.os }}, machine ${{ matrix.machine }}
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        machine: [1, 2, 3]
+        machine: [1, 2, 3, 4]
+        exclude:
+          - {os: ubuntu-24.04, machine: 4}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
-          ref: v0.3.0
-          path: old
+          ref: 265ee0cc4c4b7c47f43e7ec5d2bcc53bb25bd99e
+          path: last
       - name: Build and record the machine
         run: |
-          mkdir out bin
+          mkdir out
           { lscpu; uname -r; getconf PAGESIZE; } | tee out/machine
-          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          sudo sysctl -w kernel.perf_event_paranoid=-1 || true
           make libhymalloc.so build/tst-api build/tst-memalign-perturb build/tst-threads
-          make -C old libhymalloc.so
-          gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o bin/calls bench/programs/calls.c
-      - name: Compare prefetch positions
+          make -C last libhymalloc.so
+          gcc -O2 -Wall -Wextra -Werror -DBLOCKS_COUNTERS -o blocks bench/why/blocks.c
+          gcc -O2 -Wall -Wextra -Werror -fno-builtin -o places bench/why/places.c
+          gcc -O2 -Wall -Wextra -Werror -fno-builtin -o slack bench/why/slack.c
+      - name: Compare ordinary-page reads and hardware events
         run: |
-          python3 bench/why/adapt.py target 12 87${{ matrix.machine }} out \
+          python3 bench/why/adapt.py counters 10 88${{ matrix.machine }} out \
             > out/build.log 2>&1 || {
               tail -40 out/build.log
               if test -f out/errors; then tail -20 out/errors; fi
@@ -50,5 +55,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: target-${{ matrix.os }}-${{ matrix.machine }}
+          name: counters-${{ matrix.os }}-${{ matrix.machine }}
           path: out

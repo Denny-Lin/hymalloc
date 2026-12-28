@@ -30,6 +30,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef BLOCKS_COUNTERS
+# include "block-counters.h"
+#endif
+
 static uint64_t *block[1024];
 static volatile uint64_t result;
 
@@ -109,6 +113,9 @@ main (int argc, char **argv)
     return 2;
   uint64_t sum = 0;
   char memory[4096] = "";
+#ifdef BLOCKS_COUNTERS
+  int counted = 0;
+#endif
   double start = now ();
   if (strcmp (argv[1], "grow") == 0)
     for (int t = 0; t < times; t++)
@@ -151,6 +158,14 @@ main (int argc, char **argv)
     {
       get (bytes, bytes, count);
       snapshot ("/proc/self/smaps_rollup", memory, sizeof memory);
+#ifdef BLOCKS_COUNTERS
+      if (triad || strcmp (argv[1], "sum") == 0
+          || strcmp (argv[1], "random") == 0)
+        {
+          block_counters_begin ();
+          counted = 1;
+        }
+#endif
       start = now ();
       if (strcmp (argv[1], "sum") == 0)
 	for (int t = 0; t < times; t++)
@@ -180,6 +195,10 @@ main (int argc, char **argv)
 	return 2;
     }
   double seconds = now () - start;
+#ifdef BLOCKS_COUNTERS
+  if (counted)
+    block_counters_end ();
+#endif
   result = sum;
   struct rusage u;
   if (getrusage (RUSAGE_SELF, &u) != 0 || seconds <= 0)
