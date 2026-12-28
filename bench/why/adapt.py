@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""adapt.py layout|counters|prefetch|target ROUNDS SEED OUT
+"""adapt.py layout|counters|cycle|prefetch|target ROUNDS SEED OUT
 
 Build temporary, independently changed copies to identify the causes of
 the random-read and first-use costs.  None is a selected product policy.
@@ -17,8 +17,8 @@ import sys
 
 kind, rounds, seed, output = sys.argv[1:5]
 rounds, seed = int(rounds), int(seed)
-if kind not in ('layout', 'counters', 'prefetch', 'target') or rounds <= 0 or rounds % 2:
-    sys.exit('need layout, counters, prefetch or target, and positive even rounds')
+if kind not in ('layout', 'counters', 'cycle', 'prefetch', 'target') or rounds <= 0 or rounds % 2:
+    sys.exit('need layout, counters, cycle, prefetch or target, and positive even rounds')
 out = Path(output).resolve()
 out.mkdir(parents=True, exist_ok=True)
 work = Path('build/adapt') / kind
@@ -55,15 +55,17 @@ def variant(name, file, changes):
 
 arms = [f'current={Path("libhymalloc.so").resolve()}',
         f'same={Path("libhymalloc.so").resolve()}']
-if kind in ('layout', 'counters'):
+if kind in ('layout', 'counters', 'cycle'):
     # Only change ordinary-page mappings.  Whole-huge-page mappings retain
     # their existing layout, including the header page and failure accounting.
     offset = '      *offset += front - place + kept;'
     # Keep the mapping sizes, and vary only the ordinary page's start.
     # Alignment-sized lanes are an ABI property, not a CPU-model selection.
     def phase_variant(name, expression):
+        index = ('      size_t index = place / MMAP_STEP;\n'
+                 if 'index' in expression else '')
         return variant(name, malloc, [(offset,
-            '      size_t index = place / MMAP_STEP;\n'
+            index +
             '      size_t lane = front - place;\n'
             '      if (whole == 0 && front != 0)\n'
             f'        lane = {expression};\n'
@@ -76,7 +78,32 @@ if kind in ('layout', 'counters'):
             '      *offset += (whole == 0 ? (pagesize - phase) % pagesize\n'
             '\t\t\t  : front - place) + kept;')]),
     ]
-    if kind == 'counters':
+    if kind == 'cycle':
+        counter = ('  size_t place = atomic_fetch_add_relaxed (&count, 1)\n'
+                   '\t\t % (room / MMAP_STEP + 1) * MMAP_STEP;')
+        ordinal = ('  unsigned int ordinal = atomic_fetch_add_relaxed (&count, 1);\n'
+                   '  size_t place = ordinal % (room / MMAP_STEP + 1) * MMAP_STEP;')
+        for name, phase in [
+                ('global-linear', '          phase = index;\n'),
+                ('cycle-gray', '          phase = index ^ (index >> 1);\n'),
+                ('cycle-reverse',
+                 '          for (size_t bit = period >> 1; bit != 0;\n'
+                 '               bit >>= 1, index >>= 1)\n'
+                 '            if (index & 1)\n              phase |= bit;\n')]:
+            multiplier = 'unit' if name == 'cycle-reverse' else 'MMAP_STEP'
+            body = ('      size_t lane = front - place;\n'
+                    '      if (whole == 0 && front != 0)\n        {\n'
+                    '          size_t unit = MMAP_STEP & -MMAP_STEP;\n'
+                    '          size_t period = pagesize / unit;\n'
+                    '          size_t index = ordinal % period, phase = 0;\n'
+                    + phase
+                    + f'          lane = (pagesize - phase * {multiplier} % pagesize) % pagesize;\n'
+                    '        }\n'
+                    '      *offset += lane + kept;')
+            arms.append(variant(name, malloc, [(counter, ordinal), (offset, body)]))
+        arms.append(phase_variant('mapped-page',
+            '(((uintptr_t) mm / pagesize) * MMAP_STEP) % pagesize'))
+    elif kind == 'counters':
         arms += [
             phase_variant('mapped-page',
                 '(((uintptr_t) mm / pagesize) * MMAP_STEP) % pagesize'),
