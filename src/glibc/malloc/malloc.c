@@ -2780,6 +2780,11 @@ line_measure (mstate av)
       line_pay (av, &begin);
       return false;
     }
+  /* A retry pass must move on after a successful probe too.  Otherwise
+     newly freed low chunks can keep it from reaching the failed high
+     chunk again.  The probe leaves its chunk dirty by touching it.  */
+  if (n != NULL && av->line_retry_before != 0)
+    av->line_retry_before = (uintptr_t) n;
   for (uintptr_t page = lo; page < hi; page += ps)
     *(volatile char *) page = 0;
   uint64_t spent = line_pay (av, &begin);
@@ -3166,6 +3171,8 @@ line_after_free (mstate av)
               av->line_released += n->released - lo;
               n->released = lo;
               line_pull_up (n);
+              if (av->line_retry_before != 0)
+                av->line_retry_before = (uintptr_t) n;
             }
           else
             av->line_retry_before = (uintptr_t) n;

@@ -19,6 +19,7 @@ static size_t ps;
 static _Atomic uint64_t now;
 static _Atomic int inject, watching;
 static _Atomic unsigned int failed;
+static _Atomic unsigned int released[BLOCKS], retried[BLOCKS];
 static _Atomic uintptr_t partial_page;
 static uintptr_t starts[BLOCKS], ends[BLOCKS];
 
@@ -59,6 +60,10 @@ madvise (void *addr, size_t bytes, int advice)
     return syscall (SYS_madvise, addr, bytes, advice);
 
   int mode = atomic_load_explicit (&inject, memory_order_relaxed);
+  if (mode == 0)
+    for (int i = 0; i < BLOCKS; i++)
+      if (first < ends[i] && last > starts[i])
+        atomic_fetch_add_explicit (&retried[i], 1, memory_order_relaxed);
   if (mode != 0)
     {
       if (mode == 2)
@@ -75,6 +80,10 @@ madvise (void *addr, size_t bytes, int advice)
   int r = syscall (SYS_madvise, addr, bytes, advice);
   if (r != 0)
     atomic_fetch_add_explicit (&failed, 1, memory_order_relaxed);
+  else
+    for (int i = 0; i < BLOCKS; i++)
+      if (first < ends[i] && last > starts[i])
+        atomic_fetch_add_explicit (&released[i], 1, memory_order_relaxed);
   return r;
 }
 
@@ -263,9 +272,13 @@ run_case (const char *name)
         pulse (&f);
     }
   for (int i = 0; i < BLOCKS; i++)
-    if (left (i) != 0)
-      FAIL ("failed range was not retried: block %d has %zu resident pages",
-            i, left (i));
+    {
+      size_t n = left (i);
+      if (n != 0)
+        FAIL ("failed range was not retried: block %d has %zu resident pages; "
+              "%u attempts after injection, %u successful releases",
+              i, n, atomic_load (&retried[i]), atomic_load (&released[i]));
+    }
   finish (&f);
 }
 
