@@ -32,7 +32,7 @@ All profiles use glibc.pthread.rseq=0 so Google's own per-CPU registration
 can work. Both Google configurations must report active per-CPU caches.
 Kernel transparent huge pages use madvise mode. Mimalloc's default
 architecture optimization setting is retained, including ARMv8.1 atomics.
-Google uses native Clang 18 on both architectures. The GCC shared build
+Google uses native Clang 19.1 on both architectures. The GCC shared build
 failed ARM content validation: an invalid rseq critical-section pointer
 caused a kernel-generated SIGSEGV. A GCC build is retained separately for
 diagnosis and is not used for measured results. This does not yet identify

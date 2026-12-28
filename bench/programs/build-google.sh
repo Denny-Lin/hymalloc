@@ -88,6 +88,9 @@ fi
   "${CC:-cc}" --version
   printf '\nNative C++ compiler: %s\n' "${CXX:-c++}"
   "${CXX:-c++}" --version
+  printf '\nNative compiler targets:\n'
+  "${CC:-cc}" -dumpmachine
+  "${CXX:-c++}" -dumpmachine
 } > "$metadata/compiler-versions.txt" 2>&1
 {
   for linker in ld ld.bfd ld.gold ld.lld; do
@@ -107,6 +110,18 @@ bazel aquery "${options[@]}" --output=jsonproto --noinclude_artifacts \
   --include_param_files \
   'mnemonic("CppCompile", deps(//:libgoogle_tcmalloc.so))' \
   > "$metadata/compiler-actions.json"
+if [[ "$compiler_version" == *clang* ]]; then
+  # Use the integrated assembler's corrected AArch64 local-GOT handling.
+  python3 - "$metadata/compiler-actions.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+data = json.loads(Path(sys.argv[1]).read_text())
+actions = [a for a in data["actions"] if a["mnemonic"] == "CppCompile"]
+if not actions or any("-fno-integrated-as" in a["arguments"] for a in actions):
+    raise SystemExit("Clang integrated assembler was not preserved")
+PY
+fi
 bazel aquery "${options[@]}" --output=jsonproto --noinclude_artifacts \
   --include_param_files \
   'mnemonic("CppLink", deps(//:libgoogle_tcmalloc.so))' \

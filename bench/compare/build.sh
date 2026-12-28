@@ -17,6 +17,21 @@ cp bench/compare/versions.json "$metadata/versions.json"
   uname -a
 } > "$metadata/build-tools.txt"
 
+# Clang 19.1 includes the restrict-qualified member-function correction.
+# Check it before the vendor builds and retain the native package identity.
+clang_version=$(clang-19 -dumpversion)
+case "$clang_version" in
+  19.1.*) ;;
+  *) echo "Expected native Clang 19.1, got $clang_version" >&2; exit 1 ;;
+esac
+{
+  clang-19 --version
+  clang-19 -dumpmachine
+  clang++-19 -dumpmachine
+  dpkg-query -W clang-19
+  apt-cache policy clang-19
+} > "$metadata/clang-package.txt"
+
 # Check our helpers before spending time on the four vendor builds.
 gcc -O2 -Wall -Wextra -Werror -static -o "$bundle/bin/measure" bench/compare/measure.c
 gcc -O2 -Wall -Wextra -Werror -fPIC -shared -o "$bundle/lib/verify.so" \
@@ -100,7 +115,7 @@ cp vendor/mimalloc/LICENSE "$bundle/licenses/mimalloc"
 # Keep the native GCC shared build for diagnosing its ARM rseq failure.
 # Only the separately validated Clang build goes into the measured bundle.
 CC=gcc CXX=g++ bash bench/programs/build-google.sh "$root/build-check/google-gcc"
-CC=clang-18 CXX=clang++-18 bash bench/programs/build-google.sh "$bundle/lib"
+CC=clang-19 CXX=clang++-19 bash bench/programs/build-google.sh "$bundle/lib"
 cp vendor/google/LICENSE "$bundle/licenses/google-TCMalloc"
 sh bench/programs/build.sh vendor/benchmarks/bench "$bundle/bin"
 cp vendor/benchmarks/bench/espresso/largest.espresso "$bundle/input/"
