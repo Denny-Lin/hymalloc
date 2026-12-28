@@ -8,6 +8,16 @@
 #include <string.h>
 #include <unistd.h>
 
+/* Inspect the private mapped-chunk header as tst-huge-block does.  Hide the
+   allocation bounds from the compiler for this intentional metadata read. */
+static size_t
+mapping_offset (void *mem)
+{
+  size_t *p = mem;
+  __asm__ ("" : "+r" (p));
+  return p[-2];
+}
+
 int
 main (int argc, char **argv)
 {
@@ -28,7 +38,7 @@ main (int argc, char **argv)
              No-prefix mappings must really use the original page extent. */
           if (strcmp (argv[1], "slack") == 0
               && (size_t) page == 4096
-              && spaces[j] == 0 && ((size_t *) p[i])[-2] != 0)
+              && spaces[j] == 0 && mapping_offset (p[i]) != 0)
             return 1;
           memset (p[i], 7, n);
           p[i][malloc_usable_size (p[i]) - 1] = 7;
