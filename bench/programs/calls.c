@@ -274,16 +274,16 @@ work (void *arg)
   return NULL;
 }
 
-/* The time that all calls but one in ONE_IN do not exceed.  Between the times
-   that occur it is interpolated: some clocks have steps of 40 ns, and a small
-   change would otherwise be nothing or a whole step.  */
+/* The nearest-rank quantile, represented by the occupied bin's lower bound.
+   It is at most 1/64 too small, as in bin_of.  Do not interpolate across empty
+   bins: a gap between two populations is not time that any call took.
+   combine.py marks times too close to the clock's resolution separately.  */
 static double
 quantile (int f, long one_in)
 {
   long all = 0, seen = 0;
   for (int i = 0; i < threads; i++)
     all += (f ? &w[i].f : &w[i].m)->count;
-  double before = 0;
   for (int b = 0; b < BINS; b++)
     {
       long n = 0;
@@ -293,9 +293,8 @@ quantile (int f, long one_in)
 	continue;
       long need = all - all / one_in - seen;
       if (n >= need)
-	return before + (bin_value (b) - before) * need / n;
+	return bin_value (b);
       seen += n;
-      before = bin_value (b);
     }
   return -1;
 }

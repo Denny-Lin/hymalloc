@@ -35,7 +35,7 @@ jobs:
           path: old
       - uses: actions/checkout@v7
         with:
-          ref: 05bb211fe2e940f10f69b829d6afdd76c317ea3f
+          ref: 72ff5562be8aa50327bf3fa4c1b034004b779a65
           path: before
       - uses: actions/checkout@v7
         with:
@@ -58,18 +58,21 @@ jobs:
           make -C old libhymalloc.so
           make -C before libhymalloc.so
           sh bench/programs/build.sh mimalloc-bench/bench bin
+          gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o bin/check-calls bench/programs/check-calls.c
+          bin/check-calls
+          python3 bench/programs/check-combine.py
           { bin/calls clock 1 1; cat /sys/devices/system/clocksource/clocksource0/current_clocksource; } | tee out/clock
           sha256sum libhymalloc.so old/libhymalloc.so before/libhymalloc.so | tee out/sums
       # An even number of rounds, since every second one has the reverse order.
       - name: Measure
         run: |
-          python3 bench/programs/run.py mimalloc-bench/bench bin 12 740${{ matrix.machine }} 4 \
+          python3 bench/programs/run.py mimalloc-bench/bench bin 12 760${{ matrix.machine }} 4 \
             new=libhymalloc.so same=libhymalloc.so before=before/libhymalloc.so old=old/libhymalloc.so \
             > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
       - name: Measure single calls
         run: |
           mkdir out/calls
-          python3 bench/programs/calls.py bin 12 750${{ matrix.machine }} \
+          python3 bench/programs/calls.py bin 12 770${{ matrix.machine }} \
             new=libhymalloc.so same=libhymalloc.so before=before/libhymalloc.so old=old/libhymalloc.so \
             > out/calls/output 2> out/calls/errors || { tail -20 out/calls/errors; exit 1; }
       - uses: actions/upload-artifact@v7

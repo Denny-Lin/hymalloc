@@ -25,7 +25,7 @@ of run.py that have a line of their own.
 PERCENT of the busy time of one of the runs, for all libraries alike."""
 import csv
 import sys
-from math import exp, log, sqrt
+from math import exp, isfinite, log, sqrt
 from pathlib import Path
 from statistics import mean, median, stdev
 
@@ -42,7 +42,19 @@ def read(folder, limit):
     assert lines[-1] == 'finished 0', f'{folder} did not finish'
     time, bad, seen, base, other, step = {}, set(), False, {}, {}, 0
     for x in csv.DictReader(lines[:-1]):
-        time[x['round'], x['test'], x['arm']] = float(x['time_s'])
+        key = x['round'], x['test'], x['arm']
+        assert key not in time, f'{folder}: duplicate {key}'
+        value = float(x['time_s'])
+        assert isfinite(value) and value > 0, f'{folder}: bad time for {key}'
+        time[key] = value
+    rounds = {r for r, _, _ in time}
+    tests = {test for _, test, _ in time}
+    arms = {name for _, _, name in time}
+    assert rounds and {ref, arm} <= arms, f'{folder}: empty or missing library'
+    assert {int(r) for r in rounds} == set(range(1, len(rounds) + 1)), (
+        f'{folder}: missing round')
+    assert len(time) == len(rounds) * len(tests) * len(arms), (
+        f'{folder}: incomplete rounds, tests, or libraries')
     for line in (Path(folder) / 'errors').read_text().splitlines():
         x = line.split(',')
         if x[0] == 'clock':
@@ -96,6 +108,7 @@ ref, arm, *folders = args
 assert 2 <= len(folders) <= len(T975) + 1, 'needs 2 to 21 machines'
 machines = [read(f, limit) for f in folders]
 tests = list(machines[0][0])
+assert all(set(m[0]) == set(tests) for m in machines), 'machines differ in tests'
 print(f'{arm} against {ref}: {len(folders)} machines, '
       f'{sum(m[1] for m in machines)} rounds of a program left out')
 if limit is not None and not any(m[2] for m in machines):
