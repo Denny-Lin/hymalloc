@@ -13,7 +13,7 @@ pages that it got, how often there was none free, and the share of the
 time that the host took from the CPUs while they had work.  A host that
 does not tell shows 0.  TESTS in the environment
 names the programs to run, separated by commas; all of them if it is
-empty."""
+empty. HYMALLOC_BENCH_BUDGET selects 10 (1%, the default) or 50 (5%)."""
 import os
 import random
 import re
@@ -25,6 +25,9 @@ rounds, seed, n = map(int, sys.argv[3:6])
 arms = [a.split('=', 1) for a in sys.argv[6:]]
 arms = [(name, os.path.abspath(lib)) for name, lib in arms]
 output = os.path.join(binaries, 'output')
+budget = os.environ.get('HYMALLOC_BENCH_BUDGET', '10')
+assert budget in ('10', '50'), f'unsupported release budget: {budget}'
+banner = f'release budget {int(budget) / 10:.1f}%'
 
 # As bench.sh of mimalloc-bench runs them.
 tests = {
@@ -69,14 +72,14 @@ def run(test, lib):
     prog, *args = tests[test].split()
     stdin = f'{source}/barnes/input' if test == 'barnes' else '/dev/null'
     p = subprocess.run(
-        [f'{binaries}/one', lib, 'glibc.malloc.trim_overhead=10', stdin,
+        [f'{binaries}/one', lib, f'glibc.malloc.trim_overhead={budget}', stdin,
          output, f'{binaries}/{prog}', *args],
         capture_output=True, text=True, check=True)
     out = open(output, errors='replace').read()
     sec, rss, used, faults, status = p.stdout.split()
     assert status == '0', (test, lib, status, out[-500:])
     assert 'ERROR: ld.so' not in out, (test, lib, out[:300])
-    assert out.count('release budget 1.0%') == 1, (test, lib, out[:300])
+    assert out.count(banner) == 1, (test, lib, banner, out[:300])
     if test not in own_time:
         return sec, sec, rss, used, faults
     m = re.findall(own_time[test], out)

@@ -12,7 +12,8 @@ load "large" with a fixed limit from which on every block has a mapping of its
 own; most programs do not set it.  These two have too few calls for p99.9.
 p99.99 also has calls that an interrupt of the system hit.  A run takes 1.3
 seconds: what the library does once a minute, or after a long idle time, is
-not measured.  On stderr: the step of the clock in ns."""
+not measured.  On stderr: the step of the clock in ns.
+HYMALLOC_BENCH_BUDGET selects 10 (1%, the default) or 50 (5%)."""
 import os
 import random
 import subprocess
@@ -22,6 +23,9 @@ binary = os.path.join(os.path.abspath(sys.argv[1]), 'calls')
 rounds, seed = map(int, sys.argv[2:4])
 arms = [a.split('=', 1) for a in sys.argv[4:]]
 arms = [(name, os.path.abspath(lib)) for name, lib in arms]
+budget = os.environ.get('HYMALLOC_BENCH_BUDGET', '10')
+assert budget in ('10', '50'), f'unsupported release budget: {budget}'
+banner = f'release budget {int(budget) / 10:.1f}%'
 loads = [('tiny', 1), ('tiny', 4), ('mix', 1), ('mix', 4), ('burst', 1),
          ('burst', 4), ('peak', 1), ('peak', 4), ('cross', 4), ('large', 1),
          ('large', 4), ('mapped', 1), ('mapped', 4)]
@@ -39,7 +43,7 @@ for r in range(1, rounds + 1):
         order[load] = rng.sample(arms, len(arms)) if r % 2 \
             else order[load][::-1]
         mapped = load[0] == 'mapped'
-        tunables = 'glibc.malloc.trim_overhead=10' \
+        tunables = f'glibc.malloc.trim_overhead={budget}' \
             + (':glibc.malloc.mmap_threshold=131072' if mapped else '')
         for name, lib in order[load]:
             p = subprocess.run(
@@ -48,7 +52,7 @@ for r in range(1, rounds + 1):
                 capture_output=True, text=True, check=True,
                 env={'LD_PRELOAD': lib, 'HYMALLOC_VERBOSE': '1',
                      'GLIBC_TUNABLES': tunables})
-            assert p.stderr.count('release budget 1.0%') == 1, p.stderr[:300]
+            assert p.stderr.count(banner) == 1, (banner, p.stderr[:300])
             rate, *times = map(float, p.stdout.split())
             assert len(times) == len(values)
             test = f'{load[0]}{load[1]}'

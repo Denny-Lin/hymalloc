@@ -1,7 +1,7 @@
 # Measures throughput and the time of single calls on several machines at once.
 # "new" is this branch.  "same" is the same file again: what differs between
-# them is noise, and tells how small a difference can be seen.  "before" is the
-# version of the last timing, and "old" is v0.3.0.
+# them is noise, and tells how small a difference can be seen.  "before" is
+# the frozen base before the failure fix, and "old" is v0.3.0.
 name: timing
 
 on:
@@ -18,15 +18,18 @@ defaults:
 
 jobs:
   machine:
-    name: ${{ matrix.os }}, machine ${{ matrix.machine }}
+    name: ${{ matrix.os }}, budget ${{ matrix.budget }}, machine ${{ matrix.machine }}
     strategy:
       fail-fast: false
       max-parallel: 10  # leaves room for other projects of the account
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         machine: [1, 2, 3, 4, 5]
+        budget: [10, 50]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
+    env:
+      HYMALLOC_BENCH_BUDGET: ${{ matrix.budget }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
@@ -35,7 +38,7 @@ jobs:
           path: old
       - uses: actions/checkout@v7
         with:
-          ref: 72ff5562be8aa50327bf3fa4c1b034004b779a65
+          ref: 5629b26bfd751e693137f13cbf2f0910881ee489
           path: before
       - uses: actions/checkout@v7
         with:
@@ -46,6 +49,7 @@ jobs:
         run: |
           mkdir out
           { lscpu; free -m; uname -r; gcc --version | head -1; getconf PAGESIZE; } | tee out/machine
+          printf '%s\n' 'glibc.malloc.trim_overhead=${{ matrix.budget }}' | tee out/budget
           echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
       - name: Look for hardware counters
         run: |
@@ -78,7 +82,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: timing-${{ matrix.os }}-${{ matrix.machine }}
+          name: timing-${{ matrix.os }}-${{ matrix.budget }}-${{ matrix.machine }}
           path: out
 
   together:
@@ -94,13 +98,15 @@ jobs:
         run: |
           { echo '```'
             for os in ubuntu-24.04 ubuntu-24.04-arm; do
-              echo "=== $os"
-              grep 'Model name' all/timing-$os-[0-9]/machine
-              grep -H . all/timing-$os-[0-9]/counters
-              grep -H . all/timing-$os-[0-9]/clock
-              for arm in same before old; do
-                python3 bench/programs/combine.py $arm new all/timing-$os-[0-9]
-                python3 bench/programs/combine.py $arm new all/timing-$os-[0-9]/calls
+              for budget in 10 50; do
+                echo "=== $os, budget $budget"
+                grep 'Model name' all/timing-$os-$budget-[0-9]/machine || exit "$?"
+                grep -H . all/timing-$os-$budget-[0-9]/counters || exit "$?"
+                grep -H . all/timing-$os-$budget-[0-9]/clock || exit "$?"
+                for arm in same before old; do
+                  python3 bench/programs/combine.py $arm new all/timing-$os-$budget-[0-9] || exit "$?"
+                  python3 bench/programs/combine.py $arm new all/timing-$os-$budget-[0-9]/calls || exit "$?"
+                done
+                python3 bench/programs/combine.py --taken 1 same new all/timing-$os-$budget-[0-9] || exit "$?"
               done
-              python3 bench/programs/combine.py --taken 1 same new all/timing-$os-[0-9]
             done; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
