@@ -49,8 +49,9 @@ cd "$work"
 bazel() {
   # No system, home, workspace, or vendor .bazelrc can inject a toolchain.
   # Batch mode leaves no Bazel server running during the measurements.
+  # Bazel 9 requires its repository contents cache outside the main module.
   "$tools/bazelisk" --batch --ignore_all_rc_files \
-    --output_user_root="$work/bazel-user-root" "$@"
+    --output_user_root="$tools/bazel-user-root" "$@"
 }
 
 # Keep the official C++ dialect and frame pointers for allocation profiling.
