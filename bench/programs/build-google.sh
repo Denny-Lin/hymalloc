@@ -58,10 +58,11 @@ bazel() {
 # PIC applies to the full dependency graph, not just the small probe wrapper.
 options=(-c opt --jobs="$(nproc)" --cxxopt=-std=c++17 --copt=-fPIC
          --copt=-fno-omit-frame-pointer
-         # This fixed upstream snapshot emits alias attribute warnings with
+         # This fixed snapshot emits alias and raw-storage warnings with
          # GCC 13. Keep them visible without promoting them to errors. These
          # options change diagnostic severity, not optimization or code.
          --cxxopt=-Wno-error=attributes --cxxopt=-Wno-error=missing-attributes
+         --cxxopt=-Wno-error=class-memaccess
          --lockfile_mode=update)
 {
   printf 'source_repository=https://github.com/google/tcmalloc\n'

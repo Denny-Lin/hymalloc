@@ -59,6 +59,10 @@ git -C vendor/jemalloc fetch --depth=1 origin \
   refs/tags/5.4.0:refs/tags/5.4.0
 test "$(git -C vendor/jemalloc rev-parse '5.4.0^{commit}')" \
   = 7a34f18502e7b222724097cdcd499b437d189acc
+# Out-of-tree discovery can inspect the enclosing benchmark repository.
+# Derive the version in the verified vendor checkout instead.
+jemalloc_version=$(git -C vendor/jemalloc describe --long --abbrev=40 --match=5.4.0)
+test "$jemalloc_version" = 5.4.0-0-g7a34f18502e7b222724097cdcd499b437d189acc
 (
   cd vendor/jemalloc
   autoconf
@@ -66,7 +70,7 @@ test "$(git -C vendor/jemalloc rev-parse '5.4.0^{commit}')" \
 (
   cd build-jemalloc
   ../vendor/jemalloc/configure --prefix="$root/build-jemalloc/install" \
-    --enable-shared --disable-static
+    --enable-shared --disable-static --with-version="$jemalloc_version"
   make -j"$(nproc)"
 ) 2>&1 | tee "$metadata/jemalloc-build.log"
 cp -L build-jemalloc/lib/libjemalloc.so.2 "$bundle/lib/libjemalloc.so"
