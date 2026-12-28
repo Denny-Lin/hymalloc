@@ -24,7 +24,7 @@ jobs:
         set: [always, madvise]  # when Linux uses huge pages
         machine: [1, 2, 3, 4]
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        exclude:  # the processors differ more on x86-64
+        exclude:  # four x86-64 and two arm64 machines per THP mode
           - {os: ubuntu-24.04-arm, machine: 3}
           - {os: ubuntu-24.04-arm, machine: 4}
     runs-on: ${{ matrix.os }}
@@ -42,17 +42,60 @@ jobs:
           echo ${{ matrix.set }} | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
           uname -r | tee -a out/machine
           make libhymalloc.so
+          make build/tst-api build/tst-memalign-perturb build/tst-threads
           make -C last libhymalloc.so
-          cp last/libhymalloc.so same.so
           gcc -O2 -Wall -Wextra -Werror -o blocks bench/why/blocks.c
-      # "same" is the same version as "last": what differs between them is noise.
+          gcc -O2 -Wall -Wextra -Werror -fno-builtin -o places bench/why/places.c
+      # "same" is the current library again, to measure same-version noise.
+      # Whole-huge-page cases under "always" are negative controls.
       - name: Large blocks
         run: |
-          python3 bench/why/blocks.py ./blocks 10 83${{ matrix.machine }} \
-            new=libhymalloc.so last=last/libhymalloc.so same=same.so \
-            > out/output 2> out/errors || { tail -20 out/errors; exit 1; }
+          python3 bench/why/adapt.py layout 10 84${{ matrix.machine }} out \
+            > out/build.log 2>&1 || {
+              tail -40 out/build.log
+              if test -f out/errors; then tail -20 out/errors; fi
+              exit 1
+            }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ${{ matrix.set }}-${{ matrix.os }}-${{ matrix.machine }}
+          path: out
+
+  prefetch:
+    name: prefetch, ${{ matrix.os }}, machine ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        machine: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: v0.3.0
+          path: old
+      - name: Build and record the machine
+        run: |
+          mkdir out bin
+          { lscpu; uname -r; getconf PAGESIZE; } | tee out/machine
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          make libhymalloc.so build/tst-api build/tst-memalign-perturb build/tst-threads
+          make -C old libhymalloc.so
+          gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o bin/calls bench/programs/calls.c
+      - name: Compare first use and allocation patterns
+        run: |
+          python3 bench/why/adapt.py prefetch 12 85${{ matrix.machine }} out \
+            > out/build.log 2>&1 || {
+              tail -40 out/build.log
+              if test -f out/errors; then tail -20 out/errors; fi
+              exit 1
+            }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: prefetch-${{ matrix.os }}-${{ matrix.machine }}
           path: out

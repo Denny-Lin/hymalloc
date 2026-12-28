@@ -1,0 +1,161 @@
+# Copyright (C) 2026 Hungyu Lin <dennylin0707@gmail.com>
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""adapt.py layout|prefetch ROUNDS SEED OUT
+
+Build temporary, independently changed copies to identify the causes of
+the random-read and first-use costs.  None is a selected product policy.
+The current library and an identical control are included in every run.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+kind, rounds, seed, output = sys.argv[1:5]
+rounds, seed = int(rounds), int(seed)
+if kind not in ('layout', 'prefetch') or rounds <= 0 or rounds % 2:
+    sys.exit('need layout or prefetch, and positive even rounds')
+out = Path(output).resolve()
+out.mkdir(parents=True, exist_ok=True)
+work = Path('build/adapt') / kind
+work.mkdir(parents=True, exist_ok=True)
+malloc = 'src/glibc/malloc/malloc.c'
+small = 'src/small.c'
+
+
+def edit(text, old, new):
+    if text.count(old) != 1:
+        sys.exit(f'expected one occurrence: {old!r}')
+    return text.replace(old, new)
+
+
+def variant(name, file, changes):
+    tree = work / name
+    tree.mkdir()
+    shutil.copytree('src', tree / 'src')
+    shutil.copy('Makefile', tree)
+    text = (tree / file).read_text()
+    for old, new in changes:
+        text = edit(text, old, new)
+    (tree / file).write_text(text)
+    subprocess.run(['make', '-C', str(tree), 'libhymalloc.so'], check=True)
+    lib = (tree / 'libhymalloc.so').resolve()
+    # These check the public API, without requiring a particular placement.
+    for test in ('tst-api', 'tst-memalign-perturb', 'tst-threads'):
+        for mode in ('0', '1000'):
+            subprocess.run([str(Path('build') / test)], check=True, timeout=120,
+                           env=os.environ | {'LD_PRELOAD': str(lib),
+                                'GLIBC_TUNABLES': f'glibc.malloc.trim_overhead={mode}'})
+    return f'{name}={lib}'
+
+
+arms = [f'current={Path("libhymalloc.so").resolve()}',
+        f'same={Path("libhymalloc.so").resolve()}']
+if kind == 'layout':
+    # Only change ordinary-page mappings.  Whole-huge-page mappings retain
+    # their existing layout, including the header page and failure accounting.
+    front = '  size_t front = ALIGN_UP (place, pagesize), all = front + block;'
+    offset = '      *offset += front - place + kept;'
+    arms += [
+        f'plain={Path("last/libhymalloc.so").resolve()}',
+        variant('page', malloc, [(front,
+            '  if (whole == 0)\n    place %= pagesize;\n' + front)]),
+        variant('line', malloc, [(offset,
+            '      *offset += (whole == 0 ? 0 : front - place) + kept;')]),
+        variant('plain-layout', malloc, [(front,
+            '  if (whole == 0)\n    place = 0;\n' + front)]),
+        variant('unpaired', malloc, [(offset,
+            '      size_t index = place / MMAP_STEP;\n'
+            '      size_t phase = ((index ^ (index >> 1)) * MMAP_STEP) % pagesize;\n'
+            '      *offset += (whole == 0 ? (pagesize - phase) % pagesize\n'
+            '\t\t\t  : front - place) + kept;')]),
+    ]
+    loads = [('sum', 4 << 20, 64, 2), ('sum', 4 << 20, 128, 1),
+             ('random', 4 << 20, 64, 30), ('random', 4 << 20, 128, 30),
+             ('sum', 5 << 20, 32, 3), ('random', 5 << 20, 32, 30),
+             ('random', 8000000, 32, 30), ('triad', 4 << 20, 24, 8),
+             ('triad', 4 << 20, 96, 2), ('fixed', 4 << 20, 64, 2),
+             ('fixed', 3 * (1 << 20) + (1 << 20) // 10, 64, 2),
+             ('part', 4 << 20, 64, 10)]
+    runner = Path('bench/why/blocks.py').read_text()
+    start = runner.index('loads = ')
+    end = runner.index('rng = random.Random(seed)')
+    runner = runner[:start] + f'loads = {loads!r}\n' + runner[end:]
+    script = work / 'blocks.py'
+    script.write_text(runner)
+    binary = './blocks'
+    (out / 'intervention.json').write_text(json.dumps({
+        'changed': 'only mappings for which whole == 0',
+        'host_thp_mode': Path('/sys/kernel/mm/transparent_hugepage/enabled').read_text().strip(),
+        'always_negative_controls': [
+            '4 MiB, 8000000 bytes, and 3.1 MiB retain whole-huge-page layouts'],
+        'always_active_cases': [
+            '5 MiB uses at most half of the last huge page, so whole == 0'],
+    }, indent=2) + '\n')
+    for arm in arms:
+        name, lib = arm.split('=', 1)
+        p = subprocess.run(
+            ['./places', str(4 << 20), '64'], check=True, capture_output=True,
+            text=True, env=os.environ | {'LD_PRELOAD': lib,
+                  'HYMALLOC_VERBOSE': '1',
+                  'GLIBC_TUNABLES': 'glibc.malloc.mmap_threshold=131072'})
+        if p.stderr.count('release budget 1.0%') != 1 or 'ERROR: ld.so' in p.stderr:
+            sys.exit(f'{name}: {p.stderr}')
+        (out / f'places-{name}').write_text(p.stdout)
+else:
+    # A measured cache-line size, with the ABI alignment as a safe fallback.
+    line_state = ('static struct small_kind small_kinds[SMALL_CLASSES];',
+        'static struct small_kind small_kinds[SMALL_CLASSES];\n'
+        '/* TO LEARN: this diagnostic reads the hardware line size.  The ABI\n'
+        '   alignment is only a safe fallback when it is unavailable. */\n'
+        'static size_t small_prefetch_line = MALLOC_ALIGNMENT;')
+    line_init = ('small_setup (void)\n{',
+        'small_setup (void)\n{\n'
+        '  int saved_errno = errno;\n'
+        '  long line = sysconf (_SC_LEVEL1_DCACHE_LINESIZE);\n'
+        '  if (line > 0)\n    small_prefetch_line = line;\n'
+        '  __set_errno (saved_errno);')
+    first = '  __builtin_prefetch (top[-1], 1);'
+    wide = ('  void *next = top[-1];\n'
+        '  __builtin_prefetch (next, 1);\n'
+        '  if (next != NULL)\n'
+        '    for (size_t off = small_prefetch_line;\n'
+        '         off < MIN (small_kinds[class].size, GLRO (dl_pagesize));\n'
+        '         off += small_prefetch_line)\n'
+        '      __builtin_prefetch ((char *) next + off, 1);')
+    function = Path(small).read_text()
+    start = function.index('static struct small_pack *\nsmall_other_part (')
+    end = function.index('/* As small_malloc_slow,', start)
+    donor_old = function[start:end]
+    donor_new = donor_old.replace('small_part_next', 'small_donor[class]')
+    arms += [
+        f'old={Path("old/libhymalloc.so").resolve()}',
+        variant('no-prefetch', small, [(first, '')]),
+        variant('wide', small, [line_state, line_init, (first, wide)]),
+        variant('donor', small, [
+            ('static __thread uint8_t small_refills[SMALL_CLASSES] attribute_tls_model_ie;',
+             'static __thread uint8_t small_refills[SMALL_CLASSES] attribute_tls_model_ie;\n'
+             'static __thread unsigned int small_donor[SMALL_CLASSES] attribute_tls_model_ie;'),
+            (donor_old, donor_new)]),
+    ]
+    loads = [('burst', 1), ('burst', 4), ('mix', 4), ('tiny', 1),
+             ('peak', 4), ('cross', 4)]
+    runner = Path('bench/programs/calls.py').read_text()
+    runner, changed = re.subn(r'(?ms)^loads = \[.*?\]\n', f'loads = {loads!r}\n', runner)
+    if changed != 1:
+        sys.exit('cannot replace calls loads')
+    script = work / 'calls.py'
+    script.write_text(runner)
+    binary = './bin'
+
+with (out / 'libraries').open('w') as f:
+    for arm in arms:
+        name, lib = arm.split('=', 1)
+        f.write(f'{name},{hashlib.sha256(Path(lib).read_bytes()).hexdigest()}\n')
+with (out / 'output').open('w') as o, (out / 'errors').open('w') as e:
+    subprocess.run([sys.executable, str(script), binary, str(rounds),
+                    str(seed), *arms], check=True, stdout=o, stderr=e)
