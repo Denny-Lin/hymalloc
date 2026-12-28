@@ -36,11 +36,30 @@ static bool shift;
    boundary.  */
 static bool at_end;
 
+/* For cut_failure, put the start halfway into a huge page so there is
+   something to cut off at both ends.  */
+enum { PREFIX = 1, SUFFIX = 2 };
+static unsigned refuse, refused;
+static uintptr_t first, limit;
+
 void *
 mmap (void *addr, size_t len, int prot, int flags, int fd, off_t offset)
 {
   static _Atomic unsigned calls;
   size_t skip = 0;
+  if (refuse && addr == NULL && len >= 2 * huge)
+    {
+      char *p = (char *) syscall (SYS_mmap, addr, len + huge, prot, flags, fd,
+				  offset);
+      CHECK (p != MAP_FAILED);
+      skip = (huge / 2 - (uintptr_t) p) % huge;
+      if (skip != 0)
+	CHECK (syscall (SYS_munmap, p, skip) == 0);
+      CHECK (syscall (SYS_munmap, p + skip + len, huge - skip) == 0);
+      first = (uintptr_t) p + skip;
+      limit = first + len;
+      return p + skip;
+    }
   if (at_end && addr == NULL && len < huge)
     {
       char *p = (char *) syscall (SYS_mmap, addr, len + huge, prot, flags, fd,
@@ -64,6 +83,23 @@ mmap (void *addr, size_t len, int prot, int flags, int fd, off_t offset)
     return p;
   CHECK (syscall (SYS_munmap, p, skip) == 0);
   return p + skip;
+}
+
+int
+munmap (void *addr, size_t len)
+{
+  if (refuse && len < huge)
+    {
+      unsigned end = (uintptr_t) addr == first ? PREFIX
+		     : (uintptr_t) addr + len == limit ? SUFFIX : 0;
+      if (refuse & end)
+	{
+	  refused |= end;
+	  errno = ENOMEM;
+	  return -1;
+	}
+    }
+  return syscall (SYS_munmap, addr, len);
 }
 
 /* Bytes that the process has mapped.  */
@@ -136,6 +172,42 @@ static size_t
 mapping (void *mem)
 {
   return offset (mem) + malloc_usable_size (mem) + 24;
+}
+
+/* free must release even the pages malloc could not cut off.  Check the
+   kernel's count independently of the chunk header and malloc's counters.  */
+static void
+cut_failure (void)
+{
+  if (!boundary)
+    return;
+  size_t n = 2 * huge;
+  mapped_bytes ();
+  size_t base = mapped_bytes ();
+  for (unsigned ends = PREFIX; ends <= (PREFIX | SUFFIX); ends++)
+    for (int grow = 0; grow <= 1; grow++)
+      {
+        refused = 0;
+        refuse = ends;
+        errno = 0;
+        unsigned char *p = malloc (n);
+        refuse = 0;
+        CHECK (p != NULL && errno == 0 && refused == ends);
+        CHECK (malloc_usable_size (p) >= n);
+        size_t bytes = mapping (p);
+        CHECK (mapped_bytes () == base + bytes);
+        struct mallinfo2 m = mallinfo2 ();
+        CHECK (m.hblks == 1 && m.hblkhd == bytes);
+        if (grow)
+	  {
+	    p[0] = p[n - 1] = 1;
+	    p = realloc (p, 3 * huge);
+	    CHECK (p != NULL && p[0] == 1 && p[n - 1] == 1);
+	    CHECK (mapped_bytes () == base + mapping (p));
+	  }
+        free (p);
+        CHECK (mapped_bytes () == base && mallinfo2 ().hblkhd == 0);
+      }
 }
 
 /* How far the start of a mapping is before the last page in front of a
@@ -257,7 +329,9 @@ resize (void)
       check_place (p, n);
       if (boundary)
 	{
-	  CHECK (realloc (p, n + huge / 8) == p);
+	  uintptr_t old_addr = (uintptr_t) address_of (p);
+	  p = realloc (p, n + huge / 8);
+	  CHECK ((uintptr_t) p == old_addr);
 	  check_place (p, n + huge / 8);
 	}
       p[0] = p[n - 1] = k + 1;
@@ -308,10 +382,10 @@ resize (void)
 	mapped = need;
       for (size_t i = 0; i < old; i += 1000)
 	p[i] = content (i);
-      unsigned char *q = realloc (p, n);
-      CHECK (q != NULL);
-      CHECK (q == p || !same);
-      p = q;
+      uintptr_t old_addr = (uintptr_t) address_of (p);
+      p = realloc (p, n);
+      CHECK (p != NULL);
+      CHECK (!same || (uintptr_t) p == old_addr);
       for (size_t i = 0; i < old && i < n; i += 1000)
 	CHECK (p[i] == content (i));
       if (mapping (p) != mapped)
@@ -584,9 +658,10 @@ main (void)
     { "threads", threads, false }, { "threads, shifted", threads, true },
     { "learn", learn, false }, { "learn_at_limit", learn_at_limit, false },
     { "different", different, false },
+    { "cut_failure", cut_failure, false },
     { "grow_at_end", grow_at_end, false }, { "many", many, false },
   };
-  int failed = 0;
+  int failed = 0, skipped = 0;
   for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
     {
       int status;
@@ -603,15 +678,13 @@ main (void)
 	  exit (0);
 	}
       CHECK (waitpid (pid, &status, 0) == pid);
-      /* The system kills a process if there is too little memory.  */
-      if (WIFSIGNALED (status) && WTERMSIG (status) == SIGKILL)
-	printf ("unsupported: %s: too little memory\n", parts[i].name);
-      else if (status != 0 && !(WIFEXITED (status)
-				&& WEXITSTATUS (status) == 77))
+      if (WIFEXITED (status) && WEXITSTATUS (status) == 77)
+	skipped = 1;
+      else if (status != 0)
 	{
 	  printf ("%s has status %d\n", parts[i].name, status);
 	  failed = 1;
 	}
     }
-  return failed;
+  return failed ? 1 : skipped ? 77 : 0;
 }

@@ -5,6 +5,7 @@
    2026-12-18 and 2026-12-22 Hungyu Lin <dennylin0707@gmail.com>: malloc: Combine adjacent release steps using measured page costs and time left
    2026-12-24 and 2026-12-25 Hungyu Lin <dennylin0707@gmail.com>: malloc: Keep large free chunks in order of their address and learn how much of them to keep, and take the memory for the blocks of small.c from them
    2026-12-26 and 2026-12-27 Hungyu Lin <dennylin0707@gmail.com>: malloc: Start large mapped blocks at different places, and just before the boundary of a huge page if the system uses them
+   2026-12-27 Hungyu Lin <dennylin0707@gmail.com>: malloc: Keep track of padding when munmap fails
    See SOURCE in the top directory of these files.  */
 
 /* Malloc implementation for multiple threads without lock contention.
@@ -5216,9 +5217,10 @@ mmap_gets_huge (void)
    all of it.  Blocks below a huge page are left out so that they never use twice
    of what they need.
    If the program writes only a part of a block, the rest of the last huge page it
-   wrote to is in memory too, up to 2 MiB.  Measured with 64 blocks of 4 MiB on 5
-   x86-64 and arm64 machines: 53 to 79% less time if all of a block is written, 8
-   to 62% less for a quarter, but 49 to 211% more for only 100 kB, which is 33 to
+   wrote to is in memory too, up to 2 MiB.  Measured with blocks of 4 MiB on 5
+   x86-64 and arm64 machines with huge pages always on and a fixed mmap threshold:
+   53 to 79% less time to fill 8 blocks.  With 64 blocks, 8 to 62% less time to
+   write a quarter of each but 49 to 211% more for only 100 kB, which is 33 to
    157 microseconds a block, and 133 MiB in memory instead of 12 to 55.  From: how
    much of its large blocks the program writes, which the system can tell with
    mincore.
@@ -5290,13 +5292,18 @@ mmap_place (size_t *size, size_t *offset, size_t pagesize, size_t whole)
       size_t before = 0;
       if (whole != 0)
 	before = -((uintptr_t) mm + front + pagesize) % huge;
-      if (before != 0)
-	__munmap (mm, before);
-      if (before != extra)
-	__munmap (mm + before + all, extra - before);
-      mm += before;
-      *size = all;
-      *offset += front - place;
+      /* Cutting out part of a mapping can fail if the kernel would have to
+	 split it.  Keep any such pages in the mapping that free will release.
+	 Count a prefix in the offset as well, so the chunk stays in place.  */
+      size_t kept = 0;
+      if (before != 0 && __munmap (mm, before) != 0)
+	kept = before;
+      if (before != extra
+	  && __munmap (mm + before + all, extra - before) != 0)
+	all += extra - before;
+      mm += before - kept;
+      *size = all + kept;
+      *offset += front - place + kept;
     }
   /* There can still be room for the block alone.  */
   __set_errno (err);
@@ -5324,7 +5331,7 @@ sysmalloc_mmap (INTERNAL_SIZE_T nb, size_t pagesize, int extra_flags)
 	 TO LEARN: half of the blocks, an estimate that leaves the rest to other
 	 mappings of the program.  From: the limit, in a file of the system that a
 	 program may not be able to read.  */
-      size_t whole = mp_.n_mmaps < mp_.n_mmaps_max / 2
+      size_t whole = atomic_load_relaxed (&mp_.n_mmaps) < mp_.n_mmaps_max / 2
 		     ? mmap_whole (size, pagesize) : 0;
       if (whole != 0 && !mmap_gets_huge ())
 	whole = 0;
