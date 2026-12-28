@@ -162,7 +162,7 @@ sharer (void *arg)
       uintptr_t heap = (uintptr_t) p & -HEAP;
       size_t rest = accessible (heap) - (uintptr_t) p;
       /* Not in the main arena, where the start of a heap is something else.  */
-      if (((uintptr_t *) p)[-1] & 4 && rest > huge / 2 + (128 << 10))
+      if (((uintptr_t *) address_of (p))[-1] & 4 && rest > huge / 2 + (128 << 10))
 	FAIL ("%zu bytes are accessible after a block of one of %d threads",
 	      rest, SHARERS);
     }

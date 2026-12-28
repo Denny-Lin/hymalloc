@@ -419,6 +419,11 @@ hymalloc_register_fork (void)
 static void __attribute__ ((constructor))
 hymalloc_load (void)
 {
+  /* Avoid opening sysfs for the first time inside a large allocation.
+     An earlier constructor can already have started another thread.  */
+  int err = errno;
+  atomic_store_relaxed (&mmap_thp_mode, __get_thp_mode ());
+  __set_errno (err);
   hymalloc_register_fork ();
 }
 

@@ -6,6 +6,7 @@
    2026-12-24 and 2026-12-25 Hungyu Lin <dennylin0707@gmail.com>: malloc: Keep large free chunks in order of their address and learn how much of them to keep, and take the memory for the blocks of small.c from them
    2026-12-26 and 2026-12-27 Hungyu Lin <dennylin0707@gmail.com>: malloc: Start large mapped blocks at different places, and just before the boundary of a huge page if the system uses them
    2026-12-27 Hungyu Lin <dennylin0707@gmail.com>: malloc: Keep track of padding when munmap fails
+   2026-12-27 Hungyu Lin <dennylin0707@gmail.com>: malloc: Respect the huge page setting and the size of a mapping after realloc
    See SOURCE in the top directory of these files.  */
 
 /* Malloc implementation for multiple threads without lock contention.
@@ -5184,22 +5185,19 @@ do_check_malloc_state (mstate av)
    asks for them.  If not, blocks at the boundaries of huge pages have no fewer
    page faults, and many of them compete for the same places in the caches of
    addresses: 128 of them took 37% more time to read together on an arm64
-   processor.  Asks the system once, for the first large block: most programs have
-   none.  If that is not possible, the answer is no.  */
+   processor.  The library reads the default at load time, while the program
+   can still open files.  Before then, or if it cannot read the setting, do
+   not assume that mappings get huge pages.  */
+static int mmap_thp_mode = thp_mode_unknown;
+
 static bool
 mmap_gets_huge (void)
 {
-  static int mode = thp_mode_unknown;
-  if (mp_.thp_pagesize != 0)
-    return mp_.thp_mode == thp_mode_always || mp_.thp_mode == thp_mode_madvise;
-  int m = atomic_load_relaxed (&mode);
-  if (m == thp_mode_unknown)
-    {
-      int err = errno;
-      m = __get_thp_mode ();
-      __set_errno (err);
-      atomic_store_relaxed (&mode, m);
-    }
+  /* hugetlb=0 sets thp_mode_never even on an 'always' host.  */
+  if (mp_.thp_mode != thp_mode_unknown)
+    return (mp_.thp_mode == thp_mode_always
+	    || (mp_.thp_mode == thp_mode_madvise && mp_.thp_pagesize != 0));
+  int m = atomic_load_relaxed (&mmap_thp_mode);
   return m == thp_mode_always;
 }
 
@@ -5263,25 +5261,33 @@ mmap_whole (size_t size, size_t pagesize)
    ways of the caches, which not every system tells.  */
 #define MMAP_STEP (9 * 64)
 
-/* Map *SIZE bytes for a block and some pages in front, so that the chunk starts
-   at another place for each block.  If WHOLE, from mmap_whole, is not 0, map this
-   many instead, and so that after the pages in front and one more is the boundary
-   of a huge page.  The system uses a huge page only if all of it is mapped.  Set
-   *SIZE to all that is mapped, and *OFFSET to where the chunk starts in it.
+/* How far a chunk can be moved from its usual place.
    TO LEARN: the places are in 1/64 of the block, an estimate: so much more memory
    and so many small pages are used at most, apart from the rest of a page, and
    half of that on average.  Those are 114 places for a block of 4 MiB.  From: how
    many blocks the program reads together, which only the processor knows.
    A block that free can learn mmap_threshold from stays one, as in mmap_whole. */
+static inline size_t
+mmap_room (size_t block)
+{
+  size_t room = block / 64;
+  if (block - CHUNK_HDR_SZ <= DEFAULT_MMAP_THRESHOLD_MAX)
+    room = MIN (room, DEFAULT_MMAP_THRESHOLD_MAX + CHUNK_HDR_SZ - block);
+  return room;
+}
+
+/* Map *SIZE bytes for a block and some pages in front, so that the chunk starts
+   at another place for each block.  If WHOLE, from mmap_whole, is not 0, map this
+   many instead, and so that after the pages in front and one more is the boundary
+   of a huge page.  The system uses a huge page only if all of it is mapped.  Set
+   *SIZE to all that is mapped, and *OFFSET to where the chunk starts in it.  */
 static char *
 mmap_place (size_t *size, size_t *offset, size_t pagesize, size_t whole)
 {
   static unsigned int count;
   int err = errno;
   size_t huge = heap_huge_page (), extra = whole != 0 ? huge - pagesize : 0;
-  size_t block = whole != 0 ? whole : *size, room = block / 64;
-  if (block - CHUNK_HDR_SZ <= DEFAULT_MMAP_THRESHOLD_MAX)
-    room = MIN (room, DEFAULT_MMAP_THRESHOLD_MAX + CHUNK_HDR_SZ - block);
+  size_t block = whole != 0 ? whole : *size, room = mmap_room (block);
   size_t place = atomic_fetch_add_relaxed (&count, 1)
 		 % (room / MMAP_STEP + 1) * MMAP_STEP;
   size_t front = ALIGN_UP (place, pagesize), all = front + block;
@@ -5969,6 +5975,12 @@ mremap_chunk (mchunkptr p, size_t new_size)
   size_t front = -(block + pagesize) % heap_huge_page ();
   new_size = ALIGN_UP (new_size + offset + CHUNK_HDR_SZ, pagesize);
 
+  /* A mapping can end at a boundary by chance.  In that case FRONT can
+     include nearly a whole huge page of data.  Do not count more padding
+     than mmap_place allows for this size.  */
+  if (whole != 0 && front > ALIGN_UP (mmap_room (whole), pagesize))
+    whole = 0;
+
   /* No need to remap if the number of pages does not change, or if malloc
      would map as many for the new size, apart from those in front.  */
   if (total_size == new_size
@@ -6449,7 +6461,12 @@ __libc_free (void *mem)
     return malloc_printerr_tail ("free(): invalid pointer");
 
 #if USE_TCACHE
-  if (__glibc_likely (size < mp_.tcache_max_bytes))
+  /* After shrinking a mapped block the chunk may be small only because
+     part of its first page precedes it.  Charge that space to the cache
+     limit, just as for a mapping starting at the chunk.  */
+  if (__glibc_likely (size < mp_.tcache_max_bytes)
+      && (!chunk_is_mmapped (p)
+	  || size + mmap_base_offset (p) < mp_.tcache_max_bytes))
     {
       /* Check to see if it's already in the tcache.  */
       tcache_entry *e = (tcache_entry *) chunk2mem (p);
@@ -8610,7 +8627,12 @@ get_dl_elf_thp_pagesize (void)
   return GL(dl_elf_thp_pagesize);
 }
 #else
-# define get_dl_thp_mode()		__get_thp_mode ()
+static __always_inline enum thp_mode_t
+get_dl_thp_mode (void)
+{
+  enum thp_mode_t mode = atomic_load_relaxed (&mmap_thp_mode);
+  return mode == thp_mode_unknown ? __get_thp_mode () : mode;
+}
 # define get_dl_elf_thp_pagesize()	__get_thp_size ()
 #endif
 

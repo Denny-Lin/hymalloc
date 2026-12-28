@@ -28,6 +28,11 @@ ALWAYS = {
         '__munmap (mm + before + all - pagesize, extra - before)'),
     'lost prefix on failure': ('kept = before;', 'kept = 0;'),
     'lost suffix on failure': ('all += extra - before;', 'all += 0;'),
+    'shrink keeps a whole page in the cache': (
+        'size + mmap_base_offset (p) < mp_.tcache_max_bytes',
+        'size < mp_.tcache_max_bytes'),
+    'shrink mistakes data for padding': (
+        'front > ALIGN_UP (mmap_room (whole), pagesize)', 'false'),
     'all blocks start at the same place': (
         '% (room / MMAP_STEP + 1) * MMAP_STEP', '* 0'),
     'blocks only differ in whole pages': (
@@ -133,6 +138,10 @@ def run(name):
           and set(exits.values()) <= allowed and 'unsupported:' not in p.stdout)
     if name in ('lost prefix on failure', 'lost suffix on failure'):
         ok = ok and exits == {'cut_failure': 1}
+    if name == 'shrink keeps a whole page in the cache':
+        ok = ok and exits.get('shrink_to_small') == 1
+    if name == 'shrink mistakes data for padding':
+        ok = ok and exits.get('shrink_at_boundary') == 1
     details = '; '.join(f'{part}: {code}' for part, code in exits.items())
     if not ok:
         details += f' driver={p.returncode}\n{p.stdout[-1200:]}{p.stderr[-1200:]}'

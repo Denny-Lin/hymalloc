@@ -70,6 +70,7 @@ jobs:
           make libhymalloc.so build/tst-huge-block
           echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
           LD_PRELOAD=$PWD/libhymalloc.so build/tst-huge-block
+          GLIBC_TUNABLES=glibc.malloc.hugetlb=0 LD_PRELOAD=$PWD/libhymalloc.so build/tst-huge-block
           python3 tests/mutants.py always | tee -a "$GITHUB_STEP_SUMMARY"
           echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
           LD_PRELOAD=$PWD/libhymalloc.so build/tst-huge-block

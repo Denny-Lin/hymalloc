@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -35,6 +36,8 @@ static bool shift;
 /* Whether mmap puts a small mapping just before the last page in front of a
    boundary.  */
 static bool at_end;
+/* Make the end of an ordinary mapping coincide with a huge page boundary.  */
+static bool aligned_end;
 
 /* For cut_failure, put the start halfway into a huge page so there is
    something to cut off at both ends.  */
@@ -61,12 +64,12 @@ mmap (void *addr, size_t len, int prot, int flags, int fd, off_t offset)
       limit = first + len;
       return p + skip;
     }
-  if (at_end && addr == NULL && len < huge)
+  if (addr == NULL && ((at_end && len < huge) || (aligned_end && len >= huge)))
     {
       char *p = (char *) syscall (SYS_mmap, addr, len + huge, prot, flags, fd,
 				  offset);
       CHECK (p != MAP_FAILED);
-      skip = -((uintptr_t) p + len + page) % huge;
+      skip = -((uintptr_t) p + len + (at_end ? page : 0)) % huge;
       if (skip != 0)
 	CHECK (syscall (SYS_munmap, p, skip) == 0);
       CHECK (syscall (SYS_munmap, p + skip + len, huge - skip) == 0);
@@ -388,7 +391,9 @@ resize (void)
   for (int k = 0; to[k] != 0; k++)
     {
       size_t n = to[k], mapped = mapping (p), need = pages_at (n, offset (p));
+      size_t max_front = (whole (n) / 64 + page - 1) & -page;
       bool same = whole (n) != 0 && need <= mapped
+		  && mapped <= whole (n) + max_front
 		  && whole (n) == mapped - before_boundary (p);
       if (!same)
 	mapped = need;
@@ -421,6 +426,69 @@ resize (void)
     }
   struct mallinfo2 m = mallinfo2 ();
   CHECK (m.hblks == 0 && m.hblkhd == 0);
+}
+
+/* The first allocation is too small to round up.  If its mapping happens
+   to end on a huge page boundary, the first MiB is still data, not padding.  */
+static void
+shrink_at_boundary (void)
+{
+  aligned_end = true;
+  unsigned char *p = malloc (huge + huge / 2);
+  aligned_end = false;
+  CHECK (p != NULL && mallinfo2 ().hblks == 1);
+  size_t need = pages_at (huge, offset (p));
+  CHECK (mapping (p) > need);
+  p[huge - 1] = 7;
+  p = realloc (p, huge);
+  CHECK (p != NULL && p[huge - 1] == 7);
+  CHECK (mapping (p) == need && mallinfo2 ().hblkhd == need);
+  free (p);
+
+  /* Without huge pages an ordinary mapping can look exactly like one
+     for whole huge pages.  Shrinking it must still release the tail.  */
+  if (!boundary)
+    {
+      size_t n = 2 * huge - huge / 4;
+      aligned_end = true;
+      p = malloc (2 * huge);
+      aligned_end = false;
+      CHECK (p != NULL && mallinfo2 ().hblks == 1);
+      need = pages_at (n, offset (p));
+      p = realloc (p, n);
+      CHECK (p != NULL && mapping (p) == need);
+      free (p);
+    }
+  else
+    {
+      /* Growing a block still maps only what was requested, even if
+	 a fresh malloc would round up its last huge page.  */
+      size_t n = 3 * huge - huge / 4;
+      p = malloc (2 * huge);
+      CHECK (p != NULL && mallinfo2 ().hblks == 1);
+      need = pages_at (n, offset (p));
+      p = realloc (p, n);
+      CHECK (p != NULL && mapping (p) == need);
+      free (p);
+    }
+}
+
+/* A small remainder of a mapping can fit in a tcache bin even though
+   the whole page cannot.  Exercise different positions within a page.  */
+static void
+shrink_to_small (void)
+{
+  for (size_t i = 0; i < page / 64; i++)
+    {
+      unsigned char *p = malloc (2 * huge);
+      CHECK (p != NULL && mallinfo2 ().hblks == 1);
+      p[99] = 7;
+      p = realloc (p, 100);
+      CHECK (p != NULL && p[99] == 7);
+      free (p);
+      struct mallinfo2 m = mallinfo2 ();
+      CHECK (m.hblks == 0 && m.hblkhd == 0);
+    }
 }
 
 /* A block that has no huge page, but as many pages as there are in front of the
@@ -652,8 +720,10 @@ main (void)
       close (fd);
     }
   bool asks = tunables != NULL && strstr (tunables, "hugetlb=1") != NULL;
-  boundary = page == 4096 && (strstr (mode, "[always]") != NULL
-			      || (asks && strstr (mode, "[madvise]") != NULL));
+  bool off = tunables != NULL && strstr (tunables, "hugetlb=0") != NULL;
+  boundary = !off && page == 4096
+	     && (strstr (mode, "[always]") != NULL
+		 || (asks && strstr (mode, "[madvise]") != NULL));
   dprintf (STDOUT_FILENO, "blocks are %sat the boundaries of huge pages\n",
 	   boundary ? "" : "not ");
   /* The parts map up to 40 huge pages at once, though they write less.  */
@@ -671,6 +741,8 @@ main (void)
     { "learn", learn, false }, { "learn_at_limit", learn_at_limit, false },
     { "different", different, false },
     { "cut_failure", cut_failure, false },
+    { "shrink_at_boundary", shrink_at_boundary, false },
+    { "shrink_to_small", shrink_to_small, false },
     { "grow_at_end", grow_at_end, false }, { "many", many, false },
   };
   int failed = 0, skipped = 0;
@@ -686,6 +758,12 @@ main (void)
 	  /* So that all of them have mappings of their own.  */
 	  if (parts[i].run != learn && parts[i].run != learn_at_limit)
 	    CHECK (mallopt (M_MMAP_THRESHOLD, 1 << 20) == 1);
+	  /* hugetlb=0 turns off the allocator's requests, not an 'always'
+	     kernel.  The two physical-memory checks also need the latter
+	     off.  Leave it on for every layout and realloc check.  */
+	  if (off && strstr (mode, "[always]") != NULL
+	      && (parts[i].run == memory || parts[i].run == not_written))
+	    CHECK (prctl (PR_SET_THP_DISABLE, 1, 0, 0, 0) == 0);
 	  parts[i].run ();
 	  exit (0);
 	}
