@@ -251,7 +251,9 @@ __libc_start_main (main_function main_fn, int argc, char **argv,
   if (start == NULL)
     {
       static const char message[] = "BENCH_VERIFY_ERROR libc start\n";
-      (void) write (2, message, sizeof message - 1);
+      /* Best-effort diagnostic; failure must still exit before main. */
+      ssize_t written = write (2, message, sizeof message - 1);
+      (void) written;
       _exit (117);
     }
   application_main = main_fn;

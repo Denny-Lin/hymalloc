@@ -6,7 +6,8 @@ set -euo pipefail
 root=$PWD
 bundle=$root/bundle
 metadata=$bundle/metadata
-mkdir -p "$bundle/lib" "$bundle/runtime" "$bundle/input" "$metadata" "$bundle/licenses"
+mkdir -p "$bundle/lib" "$bundle/runtime" "$bundle/input" "$bundle/bin" \
+  "$metadata" "$bundle/licenses"
 cp bench/compare/versions.json "$metadata/versions.json"
 {
   gcc --version
@@ -15,6 +16,15 @@ cp bench/compare/versions.json "$metadata/versions.json"
   autoconf --version | head -1
   uname -a
 } > "$metadata/build-tools.txt"
+
+# Check our helpers before spending time on the four vendor builds.
+gcc -O2 -Wall -Wextra -Werror -static -o "$bundle/bin/measure" bench/compare/measure.c
+gcc -O2 -Wall -Wextra -Werror -fPIC -shared -o "$bundle/lib/verify.so" \
+  bench/compare/verify.c -ldl -pthread
+gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o "$bundle/bin/stress" \
+  bench/compare/stress.c
+gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o "$bundle/bin/check-calls" \
+  bench/programs/check-calls.c
 
 # Sourceware is the canonical glibc source. Its 2.44 tag is not available
 # from every mirror, so fetch the tag there and require the fixed commit.
@@ -90,13 +100,6 @@ cp vendor/mimalloc/LICENSE "$bundle/licenses/mimalloc"
 bash bench/programs/build-google.sh "$bundle/lib"
 cp vendor/google/LICENSE "$bundle/licenses/google-TCMalloc"
 sh bench/programs/build.sh vendor/benchmarks/bench "$bundle/bin"
-gcc -O2 -Wall -Wextra -Werror -static -o "$bundle/bin/measure" bench/compare/measure.c
-gcc -O2 -Wall -Wextra -Werror -fPIC -shared -o "$bundle/lib/verify.so" \
-  bench/compare/verify.c -ldl -pthread
-gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o "$bundle/bin/stress" \
-  bench/compare/stress.c
-gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread -o "$bundle/bin/check-calls" \
-  bench/programs/check-calls.c
 cp vendor/benchmarks/bench/espresso/largest.espresso "$bundle/input/"
 cp vendor/benchmarks/bench/barnes/input "$bundle/input/barnes"
 "$bundle/bin/check-calls"
