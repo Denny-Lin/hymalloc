@@ -55,7 +55,10 @@ cmp "$out/metadata/exports.txt" "$out/metadata/source-exports.txt"
 readelf -x .text "$lib" > "$out/metadata/installed.text"
 readelf -x .text libhymalloc.so > "$out/metadata/source.text"
 cmp "$out/metadata/installed.text" "$out/metadata/source.text"
-"$lib" > "$out/metadata/banner.txt"
+# Debian packaging removes execute permission from shared libraries.
+# Run a private copy for the banner and preload the installed file below.
+install -m 0700 "$lib" build/ppa-installed-banner
+build/ppa-installed-banner > "$out/metadata/banner.txt"
 ./libhymalloc.so | cmp "$out/metadata/banner.txt" -
 grep -F 'hymalloc 0.4.0,' "$out/metadata/banner.txt"
 gcc -O2 -Wall -Wextra -Werror -fno-builtin -o build/ppa-provider tools/release/provider.c -ldl
