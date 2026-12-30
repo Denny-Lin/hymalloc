@@ -1,0 +1,17 @@
+hymalloc (0.4.0-1~ppa1~@SERIES@1) @SERIES@; urgency=medium
+
+  * New upstream release.
+    - Use learned slab caches and address-ordered large free chunks.
+    - Retry failed page releases without discarding their pending state.
+    - Keep the default release budget at 1%.
+  * Classify only the documented, exact retired-policy test failures.
+
+ -- Hungyu Lin <dennylin0707@gmail.com>  @DATE@
+
+hymalloc (0.3.0-1~ppa2~noble1) noble; urgency=medium
+
+  * Let the locked-page and reuse tests observe more than one release
+    step. Keep the final residency checks and the check on live data.
+    The installed library is unchanged.
+
+ -- Hungyu Lin <dennylin0707@gmail.com>  Fri, 18 Dec 2026 13:12:00 -0800

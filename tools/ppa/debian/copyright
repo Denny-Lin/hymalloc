@@ -1,0 +1,28 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: hymalloc
+Upstream-Contact: Hungyu Lin <dennylin0707@gmail.com>
+Source: https://github.com/Denny-Lin/hymalloc
+
+Files: *
+Copyright: 1991-2026 Free Software Foundation, Inc.
+           2026 Hungyu Lin <dennylin0707@gmail.com>
+License: LGPL-2.1+
+
+Files: debian/*
+Copyright: 2026 Hungyu Lin <dennylin0707@gmail.com>
+License: LGPL-2.1+
+
+License: LGPL-2.1+
+ This library is free software; you can redistribute it and/or
+ modify it under the terms of the GNU Lesser General Public
+ License as published by the Free Software Foundation; either
+ version 2.1 of the License, or (at your option) any later version.
+ .
+ This library is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ Lesser General Public License for more details.
+ .
+ On Debian systems, the complete text of the GNU Lesser General
+ Public License version 2.1 can be found in
+ "/usr/share/common-licenses/LGPL-2.1".

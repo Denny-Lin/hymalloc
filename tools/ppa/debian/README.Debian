@@ -1,0 +1,23 @@
+libhymalloc0
+============
+
+This package is opt-in. It does not replace the system allocator globally.
+Keep calling free as usual. On amd64:
+
+  LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libhymalloc.so.0 ./program
+
+On arm64:
+
+  LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libhymalloc.so.0 ./program
+
+The default release budget is 1%. For 5%, add
+GLIBC_TUNABLES=glibc.malloc.trim_overhead=50 to the same command.
+Set the value to 0 to disable adaptive page release. This is a maintenance
+target, not a limit on application slowdown or latency.
+
+Documentation and measured limitations:
+https://github.com/Denny-Lin/hymalloc/tree/v0.4.0/doc
+
+Source and bug reports:
+https://github.com/Denny-Lin/hymalloc
+https://github.com/Denny-Lin/hymalloc/issues

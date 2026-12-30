@@ -1,0 +1,26 @@
+Source: hymalloc
+Section: libs
+Priority: optional
+Maintainer: Hungyu Lin <dennylin0707@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ python3
+Standards-Version: 4.6.0
+Homepage: https://github.com/Denny-Lin/hymalloc
+Rules-Requires-Root: no
+
+Package: libhymalloc0
+Architecture: amd64 arm64
+Multi-Arch: same
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: adaptive memory allocator based on glibc malloc
+ hymalloc uses slab caches for small allocations and address-ordered
+ free memory for larger allocations. It learns how much freed memory
+ to retain and when to return idle pages to Linux. The default release
+ budget is 1%, a maintenance target rather than an application slowdown
+ or latency limit.
+ .
+ Load it with LD_PRELOAD=/usr/lib/<triplet>/libhymalloc.so.0.
+ Installing the package leaves the system allocator unchanged.
+ Multithreaded fork can deadlock when another thread holds a glibc
+ lock needed by fork while allocating memory.

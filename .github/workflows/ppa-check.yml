@@ -1,0 +1,120 @@
+name: Ubuntu PPA preparation
+
+on:
+  push:
+    branches: [base-test]
+    paths: [tools/ppa/**, .github/workflows/ppa-check.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 5e28575421a92750a60537b18cd9e78c0572dcd7
+          path: upstream
+      - name: Download the published v0.4.0 source and checksum
+        run: |
+          mkdir incoming source-assets source-logs
+          for file in hymalloc-v0.4.0-source.tar.gz hymalloc-v0.4.0-source.tar.gz.sha256; do
+            curl -fLSs --retry 3 --proto '=https' --proto-redir '=https' \
+              "https://github.com/Denny-Lin/hymalloc/releases/download/v0.4.0/$file" -o "incoming/$file"
+          done
+          (cd incoming; sha256sum -c hymalloc-v0.4.0-source.tar.gz.sha256)
+      - name: Prepare unsigned sources in Ubuntu 22.04
+        run: |
+          docker pull ubuntu:22.04
+          docker image inspect ubuntu:22.04 > source-logs/container-image.json
+          docker run --rm --cpus 2 --memory 6g --memory-swap 6g \
+            -e GITHUB_ACTIONS=true -v "$PWD:/work:ro" -v "$PWD/source-assets:/out" ubuntu:22.04 bash -ec '
+              export DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C
+              apt-get update
+              apt-get install -y --no-install-recommends build-essential git python3 debhelper dpkg-dev fakeroot
+              python3 /work/tools/ppa/prepare.py prepare --upstream /work/upstream \
+                --archive /work/incoming/hymalloc-v0.4.0-source.tar.gz --output /out
+              python3 /work/tools/ppa/prepare.py check --output /out
+            ' 2>&1 | tee source-logs/prepare.log
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ppa-unsigned-sources
+          path: source-assets
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ppa-source-logs
+          path: source-logs
+          if-no-files-found: warn
+          retention-days: 90
+
+  packages:
+    needs: source
+    name: ${{ matrix.series }} native ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        series: [jammy, noble, resolute, stonking]
+        include:
+          - {os: ubuntu-24.04, machine: x86_64, arch: amd64}
+          - {os: ubuntu-24.04-arm, machine: aarch64, arch: arm64}
+          - {series: jammy, image: 'ubuntu:22.04'}
+          - {series: noble, image: 'ubuntu:24.04'}
+          - {series: resolute, image: 'ubuntu:26.04'}
+          - {series: stonking, image: 'ubuntu:26.10'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: ppa-unsigned-sources
+          path: unsigned
+      - name: Build and check the exact source package and installed DEB
+        run: |
+          mkdir package-results
+          docker pull '${{ matrix.image }}'
+          docker image inspect '${{ matrix.image }}' > package-results/container-image.json
+          docker run --rm --cpus 2 --memory 6g --memory-swap 6g \
+            -e GITHUB_ACTIONS=true -v "$PWD/unsigned:/input:ro" \
+            -v "$PWD/tools/ppa:/tools:ro" -v "$PWD/package-results:/out" \
+            '${{ matrix.image }}' bash -ec '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends build-essential python3 debhelper dpkg-dev fakeroot binutils
+              bash /tools/build.sh /input /out "$1" "$2"
+            ' bash '${{ matrix.series }}' '${{ matrix.arch }}'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ppa-package-${{ matrix.series }}-${{ matrix.arch }}
+          path: package-results
+          if-no-files-found: error
+          retention-days: 90
+
+  ready:
+    needs: [source, packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ppa-*
+          path: all
+      - name: Require all eight native package completions
+        run: |
+          test "$(find all -name COMPLETE | wc -l)" -eq 8
+          test "$(find all -name 'libhymalloc0_0.4.0-1~ppa1~*.deb' | wc -l)" -eq 8
+          printf 'Four unsigned source packages and all eight native DEBs passed. No signing or upload was performed.\n' | tee -a "$GITHUB_STEP_SUMMARY"

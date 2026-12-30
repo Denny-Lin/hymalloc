@@ -1,0 +1,18 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	dh_auto_build -- PREFIX=/usr LIBDIR=/usr/lib/$(DEB_HOST_MULTIARCH)
+
+# Keep the real make status: only the exact retired-policy assertions may fail.
+override_dh_auto_test:
+	status=0; $(MAKE) -j2 check >debian/check.log 2>&1 || status=$$?; \
+	cat debian/check.log; \
+	python3 tests/check-base.py debian/check.log "$$status"
+
+override_dh_auto_install:
+	dh_auto_install --destdir=debian/tmp -- PREFIX=/usr LIBDIR=/usr/lib/$(DEB_HOST_MULTIARCH)
