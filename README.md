@@ -4,13 +4,14 @@ An adaptive memory allocator for Linux, based on glibc malloc. It learns
 how much freed memory to retain and when to return idle pages to the OS.
 Use it with `LD_PRELOAD` without changing your code.
 
-**Development snapshot, not a release.** These results describe `base-test`,
-version `0.3.1-dev`. [Stable release: v0.3.0](https://github.com/Denny-Lin/hymalloc/releases/tag/v0.3.0).
+**v0.4.0 release preparation.** [Changes and validation](doc/releases/v0.4.0.md).
 
 ## Performance
 
 Same-machine comparisons with glibc, Google TCMalloc, jemalloc and mimalloc.
 Five GitHub VMs per architecture, twelve paired rounds on each VM.
+Measured [2026-12-30](doc/results/2026-12-30/README.md) as `0.3.1-dev`.
+v0.4.0 retains these algorithms.
 
 | Platform | Allocator | Throughput, M alloc/s ↑ | p99, µs ↓ | p99.9, µs ↓ | Peak RSS index ↓ |
 | --- | --- | ---: | ---: | ---: | ---: |

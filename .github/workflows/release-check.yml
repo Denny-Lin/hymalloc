@@ -1,0 +1,106 @@
+name: release packages
+
+on:
+  push:
+    branches: [base-test]
+    paths: [tools/release/**, .github/workflows/release-check.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Ubuntu 22.04 native build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - {os: ubuntu-24.04, machine: x86_64, arch: x64}
+          - {os: ubuntu-24.04-arm, machine: aarch64, arch: arm64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and package tracked source in Ubuntu 22.04
+        run: |
+          mkdir release-assets
+          docker pull ubuntu:22.04
+          docker image inspect ubuntu:22.04 > release-assets/build-image.json
+          docker run --rm --cpus 2 --memory 6g --memory-swap 6g \
+            -e GITHUB_ACTIONS=true -v "$PWD:/src:ro" -v "$PWD/release-assets:/out" \
+            ubuntu:22.04 bash -ec '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends build-essential git python3 binutils ca-certificates
+              bash /src/tools/release/build.sh /src /out "$1"
+            ' bash '${{ matrix.machine }}'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: release-packages-${{ matrix.arch }}
+          path: release-assets
+          if-no-files-found: error
+          retention-days: 90
+
+  compatibility:
+    needs: build
+    name: Shipped binary on ${{ matrix.image }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: [ubuntu:22.04, ubuntu:24.04, debian:12]
+        include:
+          - {os: ubuntu-24.04, machine: x86_64, arch: x64}
+          - {os: ubuntu-24.04-arm, machine: aarch64, arch: arm64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-packages-${{ matrix.arch }}
+          path: release-assets
+      - name: Test extracted packages, rebuild source and verify installation
+        run: |
+          mkdir compatibility-logs
+          docker pull '${{ matrix.image }}'
+          docker image inspect '${{ matrix.image }}' > compatibility-logs/container-image.json
+          docker run --rm --cpus 2 --memory 6g --memory-swap 6g \
+            -e GITHUB_ACTIONS=true -v "$PWD/release-assets:/assets:ro" \
+            -v "$PWD/compatibility-logs:/logs" -v "$PWD/tools/release:/release-tools:ro" \
+            '${{ matrix.image }}' bash -ec '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends build-essential python3 binutils ca-certificates
+              bash /release-tools/verify.sh /assets /logs "$1"
+            ' bash '${{ matrix.machine }}'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: release-check-${{ matrix.arch }}-${{ strategy.job-index }}
+          path: compatibility-logs
+          if-no-files-found: error
+          retention-days: 90
+
+  ready:
+    needs: [build, compatibility]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: all
+      - name: Require six compatibility completions and identical source archives
+        run: |
+          test "$(find all -name COMPLETE | wc -l)" -eq 6
+          cmp all/release-packages-x64/hymalloc-v0.4.0-source.tar.gz all/release-packages-arm64/hymalloc-v0.4.0-source.tar.gz
+          printf 'Both native packages and all six compatibility checks passed. Artifacts are ready for review.\n' | tee -a "$GITHUB_STEP_SUMMARY"

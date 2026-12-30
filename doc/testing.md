@@ -2,7 +2,20 @@
 
 [README](../README.md) · [Benchmarks](benchmarks.md) · [Legacy tests](../tests/LEGACY.md)
 
-## Current validation
+## v0.4.0 release checks
+
+Fresh native builds and checks of the exact release archives are pending.
+The release preparation targets Ubuntu 22.04, Ubuntu 24.04 and Debian 12 on
+Linux x86-64 and ARM64. It also checks required glibc symbol versions,
+archive contents and checksums. Completed jobs will be linked in
+[the release notes](releases/v0.4.0.md) before publication.
+
+The earlier correctness and performance results below measured
+`0.3.1-dev`, using src tree `9262a9773761689e1f516fc783a7a18c4f9532f4`.
+v0.4.0 retains the allocator algorithms and updates version metadata.
+Those earlier jobs are not claimed as new executions of the v0.4.0 matrix.
+
+## Allocator validation before the version update
 
 Correctness-test source: `9e0dc81c557ca264c908a6e9ac49bbdbf4187630`.
 [Completed GitHub run](https://github.com/Denny-Lin/hymalloc/actions/runs/52235444016).
@@ -55,7 +68,7 @@ The intentional-wrong-code job detected all 36 large-block mutations.
 make check
 ```
 
-On this development branch, the six retired-policy tests still make
+With the new allocator base, the six retired-policy tests still make
 `make check` return failure. Use [the exact classification](../tests/LEGACY.md)
 when reading the output. The GitHub checker rejects missing results,
 unexpected diagnostics and failures in active-policy tests.
@@ -69,3 +82,10 @@ balanced rounds. It uses Ubuntu 24.04 and transparent huge
 pages in `madvise` mode. x86-64 hosts use AMD EPYC CPUs and ARM64 hosts use
 Neoverse-N2 CPUs. These are measurements on two architectures, not ten
 supported platforms. The methods and results are in [Benchmarks](benchmarks.md).
+
+The later [same-VM v0.3.0 comparison](https://github.com/Denny-Lin/hymalloc/actions/runs/52816446078)
+uses three VMs per architecture, including two Neoverse-N2 and one
+Neoverse-V3 on ARM64. All six measurement jobs and their provider/content
+checks succeeded. Its 12,960 measured records and all 8,208 summary metrics
+were independently checked offline. It is a smaller, separate batch from
+the ten-VM competitor comparison and does not replace it.

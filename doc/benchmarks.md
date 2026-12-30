@@ -1,8 +1,14 @@
-# Competitor comparison: 2026-12-30
+# Benchmark results
 
 [README](../README.md) · [All data](results/2026-12-30/README.md) · [Historical releases](history/v0.3.0.md)
 
-This is hymalloc **0.3.1-dev on base-test**, not released v0.3.0.
+## Competitor comparison: 2026-12-30
+
+This batch measured hymalloc **0.3.1-dev on base-test**.
+v0.4.0 retains its allocator algorithms and updates version metadata.
+The measurements are not relabeled as fresh v0.4.0 runs. Release changes
+and a separate comparison with v0.3.0 are in
+[the release notes](releases/v0.4.0.md).
 The [completed GitHub run](https://github.com/Denny-Lin/hymalloc/actions/runs/52728191692)
 used source and harness commit `1a31336231584314f4dc2a7aeabef39bb3d1e3a9`,
 with src tree `9262a9773761689e1f516fc783a7a18c4f9532f4`.
@@ -133,7 +139,42 @@ The budget names are maintenance-work targets, not measured total CPU
 percentages or slowdown limits. This run does not establish a general
 advantage for 5% over 1%.
 
-## Machines, libraries and settings
+## Comparison with v0.3.0: 2026-12-31
+
+The later [completed six-VM run](https://github.com/Denny-Lin/hymalloc/actions/runs/52816446078)
+compares the unmodified current allocator with v0.3.0 and three temporary
+prefetch variants. None of those variants was adopted. The current profile
+still uses version `0.3.1-dev` and src tree
+`9262a9773761689e1f516fc783a7a18c4f9532f4`.
+
+This batch has three native VMs per architecture. ARM64 uses two
+Neoverse-N2 and one Neoverse-V3. All three x86 hosts use different AMD EPYC
+models. Calls have twelve paired rounds and programs have six, with THP
+`madvise`. Intervals use three VM centers and Student t with two degrees
+of freedom. This is a separate batch from the ten-VM competitor table.
+
+Against v0.3.0, x86 burst4 throughput is 13–14% higher and allocation p99
+is 29–30% lower. ARM64 allocation p99 is about 51% higher and p99.9 about
+30% higher. The ARM throughput central estimates are 9% higher, but their
+intervals include no difference. These allocation tails include payload
+writes. They are not service-request latency.
+
+Memory depends on the workload. The five fixed-work program RSS index is
+near unchanged, while espresso uses more and alloc-test uses less. Rptest
+shows substantially higher observed RSS but is excluded from that index
+because its work-rate comparison is different. The
+[release notes](releases/v0.4.0.md#memory-compared-with-v030) give the
+program set, index values, individual changes and the earlier mixed-work
+memory comparison. A near-flat index does not mean every program uses the
+same memory.
+
+All 12,960 measured records and all 8,208 report metrics were independently
+checked against the raw results. The report and raw stdout, stderr,
+invocations and resource records are attached to the completed run. The
+existing [2026-12-30 exported data](results/2026-12-30/README.md) remain the
+unchanged competitor batch and do not contain these later measurements.
+
+## Competitor batch: machines, libraries and settings
 
 - Ubuntu 24.04, five VMs on x86-64 and five on ARM64. Every VM runs all
   nine profiles, including hymalloc 1% and 5%, sequentially.

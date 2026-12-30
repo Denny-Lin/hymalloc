@@ -54,6 +54,6 @@ covers these cases.
 small-block allocator; `src/compat` and `src/hymalloc.c` expose it as a
 separate library. The separate [glibc branch](https://github.com/Denny-Lin/hymalloc/tree/glibc)
 contains the in-tree integration work; it is not the same implementation
-as this standalone development base.
+as this standalone library.
 
 See [Authors](../AUTHORS) and [LGPL-2.1-or-later](../LICENSE).
