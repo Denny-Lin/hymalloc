@@ -1,0 +1,535 @@
+{
+  "workflow": 52728191692,
+  "source_commit": "1a31336231584314f4dc2a7aeabef39bb3d1e3a9",
+  "raw_records_checked": 28350,
+  "direct_metrics_recomputed": 1920,
+  "machine_models": {
+    "x86_64": [
+      "AMD EPYC 7763 64-Core Processor",
+      "AMD EPYC 9V45 96-Core Processor",
+      "AMD EPYC 9V74 80-Core Processor"
+    ],
+    "aarch64": [
+      "Neoverse-N2"
+    ]
+  },
+  "fixed_work_slower_cases": [
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-1",
+      "reference": "google",
+      "test": "mstressN",
+      "extra_elapsed_percent": 13.600343911161406,
+      "ci95": [
+        1.0796601338507648,
+        1.1952870845296892
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-1",
+      "reference": "google-bg",
+      "test": "mstressN",
+      "extra_elapsed_percent": 14.254694906973796,
+      "ci95": [
+        1.0658508250031355,
+        1.2247619462364503
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "cfrac",
+      "extra_elapsed_percent": 2.0232296203113176,
+      "ci95": [
+        1.0105985012899412,
+        1.0299579277896134
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "barnes",
+      "extra_elapsed_percent": 2.2555748930071173,
+      "ci95": [
+        1.0133144889418333,
+        1.0318812876758934
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "alloc-testN",
+      "extra_elapsed_percent": 2.063434762690175,
+      "ci95": [
+        1.005549893650727,
+        1.0359450864977355
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "malloc-large",
+      "extra_elapsed_percent": 28.849611333237778,
+      "ci95": [
+        1.2013054985564524,
+        1.3820150128902666
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "mstressN",
+      "extra_elapsed_percent": 43.37740989927554,
+      "ci95": [
+        1.311692331761805,
+        1.5672182547422189
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-5",
+      "reference": "glibc",
+      "test": "cache-thrashN",
+      "extra_elapsed_percent": 0.20558910686101495,
+      "ci95": [
+        1.0000950980021055,
+        1.0040205284789752
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-5",
+      "reference": "google",
+      "test": "mstressN",
+      "extra_elapsed_percent": 11.160005789622307,
+      "ci95": [
+        1.0152062126666521,
+        1.2171465001865782
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-5",
+      "reference": "google-bg",
+      "test": "mstressN",
+      "extra_elapsed_percent": 10.636743875237208,
+      "ci95": [
+        1.0155050108037234,
+        1.2053597929198872
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "cfrac",
+      "extra_elapsed_percent": 2.023018611435612,
+      "ci95": [
+        1.0107783772878458,
+        1.0297703789942851
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "barnes",
+      "extra_elapsed_percent": 2.731131629331651,
+      "ci95": [
+        1.0177677912181595,
+        1.0369443302201016
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "alloc-test1",
+      "extra_elapsed_percent": 1.4585357702314505,
+      "ci95": [
+        1.0022312475310706,
+        1.0270917521278151
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "alloc-testN",
+      "extra_elapsed_percent": 1.938935941495723,
+      "ci95": [
+        1.0002529267709934,
+        1.0388919025141226
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "malloc-large",
+      "extra_elapsed_percent": 31.21521249687118,
+      "ci95": [
+        1.2138873523526081,
+        1.418371478805701
+      ]
+    },
+    {
+      "architecture": "x86_64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "mstressN",
+      "extra_elapsed_percent": 39.74954328994767,
+      "ci95": [
+        1.256551252232587,
+        1.5542489663711685
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "glibc",
+      "test": "cfrac",
+      "extra_elapsed_percent": 0.6306274424905611,
+      "ci95": [
+        1.0056697039236244,
+        1.0069432478636537
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "glibc",
+      "test": "barnes",
+      "extra_elapsed_percent": 2.4228815933724723,
+      "ci95": [
+        1.0221290435671733,
+        1.0263329018886815
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "glibc",
+      "test": "malloc-large",
+      "extra_elapsed_percent": 31.702492852702903,
+      "ci95": [
+        1.3034358617636093,
+        1.3307556691087914
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "glibc-trim",
+      "test": "cfrac",
+      "extra_elapsed_percent": 0.6142819143925005,
+      "ci95": [
+        1.0055665277162669,
+        1.006719440844917
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "glibc-trim",
+      "test": "barnes",
+      "extra_elapsed_percent": 2.087810249907829,
+      "ci95": [
+        1.0191410155567404,
+        1.0226181502397738
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "glibc-trim",
+      "test": "malloc-large",
+      "extra_elapsed_percent": 31.663524321923695,
+      "ci95": [
+        1.3034804172340377,
+        1.32992282873378
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "jemalloc",
+      "test": "alloc-test1",
+      "extra_elapsed_percent": 3.5395293683412543,
+      "ci95": [
+        1.024857088632916,
+        1.0460418589793696
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "jemalloc",
+      "test": "alloc-testN",
+      "extra_elapsed_percent": 3.325486625924512,
+      "ci95": [
+        1.0320821911019151,
+        1.0344288738366445
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "cfrac",
+      "extra_elapsed_percent": 3.371473224303223,
+      "ci95": [
+        1.0334103928486826,
+        1.0340191612653433
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "espresso",
+      "extra_elapsed_percent": 0.6436138990929319,
+      "ci95": [
+        1.0058322018022803,
+        1.0070404388048029
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "barnes",
+      "extra_elapsed_percent": 2.1418720568560756,
+      "ci95": [
+        1.019723587944503,
+        1.02311667108822
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "alloc-test1",
+      "extra_elapsed_percent": 8.848226256736446,
+      "ci95": [
+        1.0846919827581922,
+        1.0922857868931923
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "alloc-testN",
+      "extra_elapsed_percent": 6.918960830624599,
+      "ci95": [
+        1.067630395405868,
+        1.0707510983475514
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "malloc-large",
+      "extra_elapsed_percent": 40.60977620115458,
+      "ci95": [
+        1.3863235701732557,
+        1.426154008249884
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-1",
+      "reference": "mimalloc",
+      "test": "mstressN",
+      "extra_elapsed_percent": 32.774454266761,
+      "ci95": [
+        1.232034438657112,
+        1.4308898479373235
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "glibc",
+      "test": "cfrac",
+      "extra_elapsed_percent": 0.6201754543752935,
+      "ci95": [
+        1.0056310182576422,
+        1.0067728147457955
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "glibc",
+      "test": "barnes",
+      "extra_elapsed_percent": 2.4820959687764654,
+      "ci95": [
+        1.023095199690055,
+        1.026549630702524
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "glibc",
+      "test": "malloc-large",
+      "extra_elapsed_percent": 33.954725130000796,
+      "ci95": [
+        1.3255108781260712,
+        1.353732261331725
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "glibc-trim",
+      "test": "cfrac",
+      "extra_elapsed_percent": 0.5948933798265887,
+      "ci95": [
+        1.0053739020964625,
+        1.006524294394083
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "glibc-trim",
+      "test": "barnes",
+      "extra_elapsed_percent": 2.2770234011894486,
+      "ci95": [
+        1.0199040063539544,
+        1.0256445166053345
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "glibc-trim",
+      "test": "malloc-large",
+      "extra_elapsed_percent": 33.77954380209063,
+      "ci95": [
+        1.3267428037214333,
+        1.3489401479846417
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "google",
+      "test": "mstressN",
+      "extra_elapsed_percent": 6.546119377957682,
+      "ci95": [
+        1.0010630924926454,
+        1.1340020064305196
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "jemalloc",
+      "test": "alloc-test1",
+      "extra_elapsed_percent": 3.1853071442464964,
+      "ci95": [
+        1.0256114411850834,
+        1.0381326867950837
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "jemalloc",
+      "test": "alloc-testN",
+      "extra_elapsed_percent": 3.231288381763031,
+      "ci95": [
+        1.0298921272780388,
+        1.0347393303339376
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "cfrac",
+      "extra_elapsed_percent": 3.356345478516909,
+      "ci95": [
+        1.0331359634718769,
+        1.0339911229859466
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "espresso",
+      "extra_elapsed_percent": 0.6304849693804515,
+      "ci95": [
+        1.0055693594965858,
+        1.0070408778408175
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "barnes",
+      "extra_elapsed_percent": 2.22511861612269,
+      "ci95": [
+        1.0209691748736829,
+        1.0235348072456012
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "alloc-test1",
+      "extra_elapsed_percent": 8.824282948266159,
+      "ci95": [
+        1.0812815606662147,
+        1.095248914806943
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "alloc-testN",
+      "extra_elapsed_percent": 6.938998857048917,
+      "ci95": [
+        1.066299443651997,
+        1.0724894910739733
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "malloc-large",
+      "extra_elapsed_percent": 43.047452297188805,
+      "ci95": [
+        1.4153956090949273,
+        1.4457140800232713
+      ]
+    },
+    {
+      "architecture": "aarch64",
+      "profile": "hymalloc-5",
+      "reference": "mimalloc",
+      "test": "mstressN",
+      "extra_elapsed_percent": 32.63551251543593,
+      "ci95": [
+        1.2385047156125863,
+        1.4204369961991594
+      ]
+    }
+  ]
+}
