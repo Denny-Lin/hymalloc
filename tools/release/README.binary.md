@@ -21,6 +21,9 @@ GLIBC_TUNABLES=glibc.malloc.trim_overhead=50 LD_PRELOAD="$PWD/lib/libhymalloc.so
 Set the value to `0` to disable adaptive page release. The budget is a
 maintenance-work target, not a limit on application slowdown or latency.
 These binaries require Linux x86-64 or ARM64 and glibc 2.34 or later.
+They are built on Ubuntu 22.04. [Package validation](https://github.com/Denny-Lin/hymalloc/actions/runs/52844306404)
+covers Ubuntu 22.04, Ubuntu 24.04 and Debian 12 on both architectures.
+The release page links the final archive checks.
 
 ## Performance
 

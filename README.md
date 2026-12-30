@@ -4,7 +4,7 @@ An adaptive memory allocator for Linux, based on glibc malloc. It learns
 how much freed memory to retain and when to return idle pages to the OS.
 Use it with `LD_PRELOAD` without changing your code.
 
-**v0.4.0 release preparation.** [Changes and validation](doc/releases/v0.4.0.md).
+**v0.4.0.** [Download](https://github.com/Denny-Lin/hymalloc/releases/tag/v0.4.0) · [Changes and validation](doc/releases/v0.4.0.md).
 
 ## Performance
 

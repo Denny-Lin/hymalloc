@@ -5,7 +5,7 @@
 ## Source
 
 v0.4.0 combines the small-block and heap learners described in
-[Design](design.md). Release preparation and archive validation are tracked
+[Design](design.md). Release changes and archive validation are tracked
 in [the release notes](releases/v0.4.0.md). The tested environments are
 Linux x86-64 and ARM64.
 
@@ -28,17 +28,15 @@ installation; ensure its linker and runtime loader can find that directory.
 
 ## Release binaries
 
-The following commands target the
-[v0.4.0 archives](https://github.com/Denny-Lin/hymalloc/releases/tag/v0.4.0),
-available after publication. For ARM64, replace `x64` with `arm64` in both
-commands. Native builds and tests of the exact archives are pending.
+Download the [v0.4.0 archives](https://github.com/Denny-Lin/hymalloc/releases/tag/v0.4.0)
+and their checksums. For ARM64, replace `x64` with `arm64` in both commands.
 
 ```sh
 tar xzf hymalloc-v0.4.0-linux-x64.tar.gz
 LD_PRELOAD="$PWD/hymalloc-v0.4.0-linux-x64/lib/libhymalloc.so" ./program
 ```
 
-The packaging target is glibc 2.34 or later. Compatibility is checked from
+These binaries require glibc 2.34 or later. Compatibility is checked from
 the built library's required symbols and by running the packaged files on
 Ubuntu 22.04, Ubuntu 24.04 and Debian 12 on each architecture. See
 [Testing](testing.md) for completed results.
@@ -47,7 +45,7 @@ Ubuntu 22.04, Ubuntu 24.04 and Debian 12 on each architecture. See
 
 Install from the [PPA](https://launchpad.net/~denny0707/+archive/ubuntu/hymalloc),
 then check which version is installed. The PPA remains on **v0.3.0** and is
-separate from the v0.4.0 GitHub release preparation.
+separate from the v0.4.0 GitHub release.
 
 ```sh
 sudo add-apt-repository ppa:denny0707/hymalloc

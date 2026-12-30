@@ -4,11 +4,19 @@
 
 ## v0.4.0 release checks
 
-Fresh native builds and checks of the exact release archives are pending.
-The release preparation targets Ubuntu 22.04, Ubuntu 24.04 and Debian 12 on
-Linux x86-64 and ARM64. It also checks required glibc symbol versions,
-archive contents and checksums. Completed jobs will be linked in
-[the release notes](releases/v0.4.0.md) before publication.
+The [native package validation](https://github.com/Denny-Lin/hymalloc/actions/runs/52844306404)
+built both architectures on Ubuntu 22.04 and checked the shipped libraries
+on Ubuntu 22.04, Ubuntu 24.04 and Debian 12. All six checks passed their
+archive, ABI, provider, content, source-rebuild and installation gates.
+Ubuntu 22.04 reproduced each stripped library byte-for-byte. Required
+glibc symbols do not exceed version 2.34.
+
+The [versioned correctness matrix](https://github.com/Denny-Lin/hymalloc/actions/runs/52844306095)
+also completed all eight configurations, the failure/retry proof and the
+intentional-wrong-code checks. Each full suite has 78 passed and 18 exact
+known retired-policy failures; these are classified, not relabeled as passes.
+The final archives are rebuilt and verified after documentation changes.
+Their checks are linked from the [release](https://github.com/Denny-Lin/hymalloc/releases/tag/v0.4.0).
 
 The earlier correctness and performance results below measured
 `0.3.1-dev`, using src tree `9262a9773761689e1f516fc783a7a18c4f9532f4`.
