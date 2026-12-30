@@ -100,7 +100,10 @@ def transform(helper, root, name):
         path = root / SMALL
         text = path.read_text()
         begin_marker = "small_malloc_slow (unsigned int class)\n{"
-        end_marker = "\n/* Free the block MEM of CLASS.  The pack in use of the thread is full. */"
+        # Bound the function by the next definition, not prose whose spacing
+        # differs from the pinned source. Keep the exact-match guards below.
+        end_marker = ("\nstatic void __attribute_noinline__\n"
+                      "small_free_slow (void *mem, unsigned int class)\n{")
         if text.count(begin_marker) != 1 or text.count(end_marker) != 1:
             raise ValueError("small_malloc_slow bounds changed")
         begin = text.index(begin_marker)
