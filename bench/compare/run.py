@@ -17,10 +17,10 @@ import signal
 import subprocess
 import time
 
-from contract import validate_manifest, validate_usage
+from contract import BASELINE, validate_fixed_files, validate_manifest, validate_usage
 
 PROFILES = ("glibc", "glibc-same", "glibc-trim", "google", "google-bg",
-            "jemalloc", "mimalloc")
+            "jemalloc", "mimalloc", "hymalloc-1", "hymalloc-5")
 CALLS = (("tiny", 1), ("tiny", 4), ("mix", 1), ("mix", 4),
          ("burst", 1), ("burst", 4), ("peak", 1), ("peak", 4),
          ("cross", 4), ("large", 1), ("large", 4))
@@ -69,6 +69,7 @@ def verify_bundle(bundle):
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual != expected:
             raise ValueError(f"bundle hash mismatch: {name}")
+    validate_fixed_files(manifest, (bundle / "metadata/fixed-manifest.json").read_bytes())
     return manifest
 
 
@@ -81,11 +82,13 @@ def environment(bundle, profile):
                     "google-bg": "libgoogle_tcmalloc.so",
                     "jemalloc": "libjemalloc.so",
                     "mimalloc": "libmimalloc.so",
+                    "hymalloc-1": "libhymalloc.so",
+                    "hymalloc-5": "libhymalloc.so",
                 }[profile])
     preload = str(bundle / "lib/verify.so")
     if not profile.startswith("glibc"):
         preload += ":" + str(provider)
-    return {
+    env = {
         "PATH": os.defpath, "LANG": "C", "LC_ALL": "C",
         "LD_PRELOAD": preload,
         # Google's own rseq area must be able to register. Every profile has
@@ -96,6 +99,11 @@ def environment(bundle, profile):
         "BENCH_LIBC": str(bundle / "runtime/libc.so.6"),
         "BENCH_COUNTS": "1",
     }
+    if profile.startswith("hymalloc-"):
+        budget = "10" if profile == "hymalloc-1" else "50"
+        env["GLIBC_TUNABLES"] += ":glibc.malloc.trim_overhead=" + budget
+        env["HYMALLOC_VERBOSE"] = "1"
+    return env
 
 
 def parse_verification(stderr, profile):
@@ -114,6 +122,17 @@ def parse_verification(stderr, profile):
     if profile.startswith("google"):
         if fields["per_cpu"] != "1" or int(fields["short_ns"]) <= 0 or int(fields["long_ns"]) <= 0:
             raise ValueError("Google fast mode or getters unavailable")
+    if profile.startswith("hymalloc-"):
+        banners = re.findall(r"^hymalloc (.+)$", stderr, re.M)
+        version = re.escape(BASELINE["hymalloc"]["version"])
+        budget = "1.0" if profile == "hymalloc-1" else "5.0"
+        expected = (version + r" by Hungyu Lin <dennylin0707@gmail\.com>, "
+                    r"https://github\.com/Denny-Lin/hymalloc: release budget "
+                    + re.escape(budget) + "%")
+        if len(banners) != 1 or re.fullmatch(expected, banners[0]) is None:
+            raise ValueError("wrong or missing actual hymalloc version/budget")
+        fields["hymalloc_version"] = BASELINE["hymalloc"]["version"]
+        fields["hymalloc_budget_percent"] = budget
     fields["trims"] = int(end["trims"])
     return fields
 
@@ -235,6 +254,7 @@ def main():
         raise ValueError("results already exist")
     manifest = verify_bundle(bundle)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (out / "fixed-manifest.json").write_bytes((bundle / "metadata/fixed-manifest.json").read_bytes())
     plan = {"schema": 1, "rounds": args.rounds, "seed": args.seed,
             "bundle_root": str(bundle), "out_root": str(out),
             "profiles": list(PROFILES), "programs": list(programs(bundle)),

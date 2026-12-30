@@ -14,7 +14,7 @@ import statistics
 
 from run import (CALLS, OWN_TIME, PROFILES, parse_calls, parse_reported,
                  parse_verification, programs, validate_planned_invocation)
-from contract import validate_machine, validate_manifest, validate_usage
+from contract import validate_fixed_files, validate_machine, validate_manifest, validate_usage
 
 FIXED = tuple(k for k in programs(Path(".")) if k not in OWN_TIME)
 MIN_COUNTS = (1000, 10000, 100000)  # At least ten expected observations in each tail.
@@ -83,6 +83,7 @@ def load_host(folder):
     manifest = json.loads((folder / "manifest.json").read_text())
     machine = json.loads((folder / "machine.json").read_text())
     validate_manifest(manifest)
+    validate_fixed_files(manifest, (folder / "fixed-manifest.json").read_bytes())
     validate_machine(machine, manifest)
     for row in records:
         validate_planned_invocation(row, plan, manifest)
@@ -121,11 +122,11 @@ def load_host(folder):
             "manifest": manifest, "machine": machine}
 
 
-def paired(host, phase, test, profile, getter):
+def paired(host, phase, test, profile, getter, reference="glibc"):
     logs, values, baseline = [], [], []
     for r in range(1, host["plan"]["rounds"] + 1):
         a = getter(host["index"][phase, r, test, profile])
-        b = getter(host["index"][phase, r, test, "glibc"])
+        b = getter(host["index"][phase, r, test, reference])
         if a is None or b is None or a <= 0 or b <= 0:
             return None
         logs.append(math.log(a / b))
@@ -148,10 +149,11 @@ def summarize(pairs):
             "baseline_median": statistics.median(p["baseline"] for p in pairs)}
 
 
-def program_group(hosts, profile, field, tests, invert=False):
+def program_group(hosts, profile, field, tests, invert=False, reference="glibc"):
     result = []
     for host in hosts:
-        pairs = [paired(host, "programs", t, profile, lambda row: row[field]) for t in tests]
+        pairs = [paired(host, "programs", t, profile, lambda row: row[field], reference)
+                 for t in tests]
         if any(p is None for p in pairs):
             result.append(None)
             continue
@@ -248,18 +250,47 @@ def report(hosts):
                             for h in group for r in range(1, h["plan"]["rounds"] + 1))]
                     for function in ("malloc", "free")}
             entry["profiles"][profile] = metrics
+        # Direct paired ratios avoid dividing separately summarized ratios
+        # against glibc, which would lose within-round pairing.
+        entry["hymalloc_comparisons"] = {}
+        for profile in ("hymalloc-1", "hymalloc-5"):
+            comparisons = entry["hymalloc_comparisons"][profile] = {}
+            for reference in ("glibc", "glibc-trim", "google", "google-bg", "jemalloc", "mimalloc"):
+                comparison = {
+                    "fixed11_speed_index": program_group(group, profile, "elapsed_s", FIXED,
+                                                         True, reference),
+                    "fixed11_cpu_index": program_group(group, profile, "cpu_s", FIXED,
+                                                       reference=reference),
+                    "fixed11_peak_rss_index": program_group(group, profile, "max_rss_kb", FIXED,
+                                                            reference=reference),
+                    "calls": {},
+                }
+                for mode, threads in CALLS:
+                    test = f"{mode}{threads}"
+                    comparison["calls"][test] = {
+                        field: summarize([paired(h, "calls", test, profile,
+                                                  calls_getter(field), reference) for h in group])
+                        for field in ("allocation_rate", "malloc_p99", "malloc_p999",
+                                      "malloc_p9999", "free_p99", "free_p999", "free_p9999")
+                    }
+                comparisons[reference] = comparison
         output["architectures"][arch] = entry
     return output
 
 
 def markdown(data):
-    lines = ["# Fixed competitor baseline", "",
+    lines = ["# hymalloc and fixed competitors", "",
              "Twelve paired random/reverse rounds on five VMs per architecture.",
              "Calls throughput and tails below are the four-thread burst workload.",
              "malloc latency includes payload writes and clock measurement overhead.",
              "Quantiles are medians of per-run quantiles, not a pooled-call quantile.",
              "RSS is observed process peak over eleven fixed-work programs.",
              "It is not idle retention or heap-only memory.", ""]
+    first = next(iter(data["architectures"].values()))["manifest"]
+    lines += [f'Candidate: hymalloc {first["hymalloc"]["version"]}, '
+              f'source tree `{first["hymalloc"]["source_tree"]}`.',
+              f'Competitor binaries reused from run {first["fixed_origin"]["run_id"]}. '
+              'All timings below are new measurements on the same VMs.', ""]
     def number(item, divisor=1):
         return f'{item["value_median"] / divisor:.3f}' if item["available"] else "NA"
     def ratio(item):
@@ -278,6 +309,19 @@ def markdown(data):
                          f'{number(call["malloc_p999"], 1000)} | '
                          f'{ratio(metrics["fixed11_peak_rss_index"])} |')
         lines += ["", "Full per-workload results, counts, paired ratios and intervals are in report.json.", ""]
+        lines += ["Direct hymalloc/reference ratios with 95% intervals follow.",
+                  "Higher throughput is better. Lower tails, CPU and RSS are better.",
+                  "An interval crossing 1 does not establish a difference in this experiment.", "",
+                  "| hymalloc | Reference | Burst4 throughput | p99 | p99.9 | Fixed11 CPU | Peak RSS |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+        for profile, comparisons in entry["hymalloc_comparisons"].items():
+            for reference, metrics in comparisons.items():
+                call = metrics["calls"]["burst4"]
+                cells = [profile, reference, ratio(call["allocation_rate"]),
+                         ratio(call["malloc_p99"]), ratio(call["malloc_p999"]),
+                         ratio(metrics["fixed11_cpu_index"]), ratio(metrics["fixed11_peak_rss_index"])]
+                lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
     return "\n".join(lines)
 
 

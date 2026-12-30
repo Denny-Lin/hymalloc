@@ -1,0 +1,12 @@
+{
+  "run_id": 52276457365,
+  "source_commit": "47d1998623298f56f5e30d0db7fbea710b13bb99",
+  "manifests": {
+    "x86_64": "c5257ffdc102a4b06aa7c693cde5fb013a6bfaf15a521b94d439a7fa05fa655c",
+    "aarch64": "58fee0a31eeab79d7a44868b095b511b6b01d1f275956cf364a293e5897586ba"
+  },
+  "hymalloc": {
+    "version": "0.3.1-dev",
+    "source_tree": "9262a9773761689e1f516fc783a7a18c4f9532f4"
+  }
+}

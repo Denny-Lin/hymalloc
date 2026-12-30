@@ -1,17 +1,18 @@
-# Fixed competitor baseline
+# hymalloc and fixed competitors
 
-This experiment builds stock glibc, Google TCMalloc, jemalloc and mimalloc
-at the revisions in [versions.json](versions.json). It changes no hymalloc
-product source. All builds, validation and measurements run on GitHub.
+This experiment compares the current hymalloc at 1% and 5% with stock
+glibc, Google TCMalloc, jemalloc and mimalloc at the revisions in
+[versions.json](versions.json). It changes no hymalloc product source.
+All builds, validation and measurements run on GitHub.
 
 ## Runtime and configurations
 
 Every tested process uses the same built glibc 2.44 loader and runtime,
 including when another allocator replaces malloc. The bundle preserves
 library, executable and build metadata checksums. Native x86-64 and ARM64
-bundles are built once, then reused across five VMs per architecture.
+bundles are reused across five VMs per architecture.
 
-The comparison has seven labeled configurations:
+The comparison has nine labeled configurations:
 
 | Profile | Configuration |
 | --- | --- |
@@ -22,6 +23,14 @@ The comparison has seven labeled configurations:
 | google-bg | The same Google binary with ProcessBackgroundActions on a thread |
 | jemalloc | Release shared build with default runtime settings |
 | mimalloc | Release shared build with default runtime settings |
+| hymalloc-1 | Current base-test library, trim_overhead=10 (1%) |
+| hymalloc-5 | The identical hymalloc binary, trim_overhead=50 (5%) |
+
+The current candidate version and src tree are pinned in
+[baseline.json](baseline.json). Both hymalloc modes use the ordinary Makefile
+with GCC and -O2 -g. The source commit, src tree, build log, compiler output,
+Makefile and DSO hash are retained. The actual initialized version and budget
+must appear in exactly one startup line, in addition to the DSO checks.
 
 Google's background release rate is not increased. Its actual rate and
 subrelease intervals are recorded. A zero rate inhibits background page
@@ -78,6 +87,8 @@ Negative checks require a wrong or absent provider to exit with the
 specified diagnostic. The result validator must reject missing runs,
 missing profiles, missing timed-program results, duplicate results,
 unbalanced order, incomplete usage and missing library identities.
+Separate negative checks reject a missing hymalloc provider and swapped
+1%/5% budgets even if the program itself exits successfully.
 
 Raw stdout, stderr, invocation arguments, settings and statuses are kept
 for warmups and every measured invocation. No per-run output is overwritten.
@@ -95,12 +106,32 @@ paired ratios, sample counts and intervals remain available. Indices across
 programs weight the selected workloads equally and do not describe an
 arbitrary company's production throughput.
 
+The report also pairs each hymalloc mode directly against each competitor
+within the same round and VM. These are not quotients of two separately
+summarized ratios to glibc. Throughput ratios above 1 favor hymalloc.
+Latency, CPU and peak RSS ratios below 1 favor hymalloc. An interval crossing
+1 does not establish a difference in this experiment.
+
 ## Reproduction and evidence
 
-[competitors.yml](../../.github/workflows/competitors.yml) contains the exact
-source checkouts, packages, build commands and VM matrix. Its build jobs
-produce a relocatable competitors-bundle.tar.gz. Its measurement jobs
-extract that same bundle, validate it and run:
+[competitors.yml](../../.github/workflows/competitors.yml) downloads the native
+competitor bundles from successful run
+[52276457365](https://github.com/Denny-Lin/hymalloc/actions/runs/52276457365).
+The original manifest hashes are pinned in baseline.json. Every original
+file is checked before building; all vendor libraries, workloads, input,
+runtime and original build metadata must retain their hashes afterward.
+Only the common startup verifier is rebuilt to recognize hymalloc.
+
+The initial competitor build commands and checkouts remain at commit
+47d1998623298f56f5e30d0db7fbea710b13bb99. The workflow fails if the original
+artifacts expire; it never silently rebuilds different competitor binaries.
+Creating a new fixed baseline requires a separately validated build and new
+manifest pins.
+
+The current build jobs add hymalloc and the verifier, run all content and
+negative checks, then produce a new relocatable competitors-bundle.tar.gz.
+No old timing results are reused. The measurement jobs extract that bundle,
+revalidate it and run:
 
     python3 bench/compare/check.py bundle host-check
     python3 bench/compare/run.py bundle out --rounds 12 --seed 9101

@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 
 VERSIONS = json.loads(Path(__file__).with_name("versions.json").read_text())
+BASELINE = json.loads(Path(__file__).with_name("baseline.json").read_text())
 USAGE_FIELDS = {"elapsed_s", "cpu_s", "max_rss_kb", "minor_faults", "wait_status"}
 LOADERS = {"x86_64": "runtime/ld-linux-x86-64.so.2",
            "aarch64": "runtime/ld-linux-aarch64.so.1"}
@@ -25,14 +26,26 @@ def validate_usage(usage):
         raise ValueError("empty launcher usage")
 
 
-def validate_manifest(manifest):
+def validate_manifest(manifest, frozen=False):
     arch = manifest["architecture"]
-    if manifest["schema"] != 1 or arch not in LOADERS:
+    if manifest["schema"] != (1 if frozen else 2) or arch not in LOADERS:
         raise ValueError("unsupported bundle schema or architecture")
     if manifest["loader"] != LOADERS[arch] or manifest["versions"] != VERSIONS:
         raise ValueError("wrong fixed runtime or competitor versions")
     if not re.fullmatch("[0-9a-f]{40}", manifest["source_commit"]):
         raise ValueError("missing harness source identity")
+    if frozen:
+        if manifest["source_commit"] != BASELINE["source_commit"]:
+            raise ValueError("unexpected frozen build commit")
+    else:
+        origin = {"run_id": BASELINE["run_id"],
+                  "source_commit": BASELINE["source_commit"],
+                  "manifest_sha256": BASELINE["manifests"][arch]}
+        if manifest["fixed_origin"] != origin:
+            raise ValueError("unexpected fixed competitor origin")
+        if manifest["hymalloc"] != {**BASELINE["hymalloc"],
+                                    "source_commit": manifest["source_commit"]}:
+            raise ValueError("unexpected hymalloc source or version")
     multiarch = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}[arch]
     if manifest["system_library_path"] != f"/usr/lib/{multiarch}:/lib/{multiarch}":
         raise ValueError("unexpected system library search path")
@@ -47,6 +60,10 @@ def validate_manifest(manifest):
                 "lib/google-build-metadata/MODULE.bazel.lock",
                 "lib/google-build-metadata/compiler-actions.json"}
     required |= {"bin/" + name for name in BINARIES}
+    if not frozen:
+        required |= {"lib/libhymalloc.so", "metadata/fixed-manifest.json",
+                     "metadata/hymalloc-build.log", "metadata/hymalloc-build-tools.txt",
+                     "metadata/hymalloc-Makefile", "metadata/hymalloc.json"}
     if not isinstance(hashes, dict) or not required.issubset(hashes):
         raise ValueError("missing required executable, runtime or metadata hashes")
     for name, value in hashes.items():
@@ -55,6 +72,25 @@ def validate_manifest(manifest):
             raise ValueError("invalid bundle hash path")
         if not re.fullmatch("[0-9a-f]{64}", value):
             raise ValueError("invalid bundle hash")
+    if not frozen and hashes["metadata/fixed-manifest.json"] != BASELINE["manifests"][arch]:
+        raise ValueError("wrong frozen manifest checksum")
+
+
+def validate_fixed_files(manifest, original_bytes):
+    """Check provenance independently of the new bundle's own hash table."""
+    import hashlib
+    expected = BASELINE["manifests"][manifest["architecture"]]
+    if hashlib.sha256(original_bytes).hexdigest() != expected:
+        raise ValueError("frozen manifest is not the approved baseline")
+    original = json.loads(original_bytes)
+    validate_manifest(original, frozen=True)
+    if original["architecture"] != manifest["architecture"]:
+        raise ValueError("frozen architecture differs")
+    for name, value in original["sha256"].items():
+        # Only the common startup verifier is rebuilt to accept hymalloc.
+        # Competitor DSOs, benchmark binaries, input and runtime stay exact.
+        if name != "lib/verify.so" and manifest["sha256"].get(name) != value:
+            raise ValueError(f"fixed competitor file changed: {name}")
 
 
 def validate_machine(machine, manifest):

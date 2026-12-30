@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 defaults:
   run:
@@ -15,42 +16,26 @@ defaults:
 
 jobs:
   build:
-    name: build and verify (${{ matrix.os }})
+    name: reuse competitors, build hymalloc (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 100
+    timeout-minutes: 30
     env:
       CC: gcc
       CXX: g++
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
-          repository: google/tcmalloc
-          ref: f9549571044cb9184e58ab0c4d1c06b2991802d8
-          path: vendor/google
-      - uses: actions/checkout@v7
-        with:
-          repository: jemalloc/jemalloc
-          ref: 7a34f18502e7b222724097cdcd499b437d189acc
-          path: vendor/jemalloc
-      - uses: actions/checkout@v7
-        with:
-          repository: microsoft/mimalloc
-          ref: b6d7aea7fb5715860553ed358d8beccab6de7902
-          path: vendor/mimalloc
-      - uses: actions/checkout@v7
-        with:
-          repository: daanx/mimalloc-bench
-          ref: 79054440fe3de71e812dd53fbdae2d294cc96c67
-          path: vendor/benchmarks
-      - name: Build prerequisites
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y autoconf bison gawk libtool cmake ninja-build texinfo gdb clang-19
+          name: competitors-bundle-${{ matrix.os }}
+          run-id: 52276457365
+          github-token: ${{ github.token }}
+          path: fixed-package
+      - name: Extract the approved native baseline
+        run: tar xzf fixed-package/competitors-bundle.tar.gz
       - name: Capture the runner rseq configuration
         run: |
           python3 - <<'PY'
@@ -77,15 +62,10 @@ jobs:
           path: kernel-state
           if-no-files-found: error
           retention-days: 90
-      - name: Build immutable libraries and validate the real harness
+      - name: Build the current hymalloc and validate every configuration
         run: |
           ulimit -c 0
           bash bench/compare/build.sh
-      - name: Capture a backtrace for a failed content check
-        if: failure()
-        run: |
-          ulimit -c 0
-          python3 bench/compare/diagnose.py build-check
       - uses: actions/upload-artifact@v7
         with:
           name: competitors-bundle-${{ matrix.os }}
@@ -112,7 +92,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
         machine: [1, 2, 3, 4, 5]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

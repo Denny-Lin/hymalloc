@@ -3,14 +3,15 @@
 """GitHub-only validation of the real verifier, runner and result checker."""
 import copy
 import json
+import math
 from pathlib import Path
 import sys
 
 from run import (CALLS, OWN_TIME, PROFILES, command_line, environment, invoke, parse_calls,
                  parse_verification, programs, verify_bundle)
 from run import validate_planned_invocation
-from report import validate_grid
-from contract import validate_manifest, validate_usage
+from report import paired, validate_grid
+from contract import validate_fixed_files, validate_manifest, validate_usage
 
 
 def must_fail(function, message):
@@ -71,6 +72,36 @@ def main():
     if "BENCH_VERIFY_ERROR provider mismatch: malloc\n" not in (raw / "stderr").read_text():
         raise AssertionError("missing-provider diagnostic was not the intended one")
 
+    def absent_hymalloc():
+        invoke(bundle, out, manifest, "hymalloc-1", ["/bin/true"],
+               "negative", "absent", 0, timeout=30,
+               override={"LD_PRELOAD": str(bundle / "lib/verify.so")})
+    must_fail(absent_hymalloc, "missing hymalloc cannot use stock malloc")
+    raw = out / "raw/negative/00/absent/hymalloc-1"
+    usage = json.loads((raw / "launcher.stdout").read_text())
+    if (usage["wait_status"] != 117 * 256
+            or "BENCH_VERIFY_ERROR provider mismatch: malloc\n" not in (raw / "stderr").read_text()):
+        raise AssertionError("missing hymalloc did not fail at the provider check")
+
+    # These must fail even though the library is genuinely loaded and the
+    # process exits normally: a mislabeled budget would invalidate the pair.
+    for profile, wrong_budget in (("hymalloc-1", "50"), ("hymalloc-5", "10")):
+        def wrong_budget_run():
+            invoke(bundle, out, manifest, profile, ["/bin/true"],
+                   "negative", "budget", 0, timeout=30,
+                   override={"GLIBC_TUNABLES": "glibc.pthread.rseq=0:glibc.malloc.trim_overhead="
+                             + wrong_budget})
+        must_fail(wrong_budget_run, profile + " must verify its actual budget")
+        raw = out / "raw/negative/00/budget" / profile
+        usage = json.loads((raw / "launcher.stdout").read_text())
+        if usage["wait_status"] != 0:
+            raise AssertionError("wrong-budget check failed for an unrelated process error")
+        stderr = (raw / "stderr").read_text()
+        actual_profile = "hymalloc-5" if profile == "hymalloc-1" else "hymalloc-1"
+        # Prove the actual output is otherwise valid for the opposite budget.
+        actual_stderr = stderr.replace("profile=" + profile, "profile=" + actual_profile)
+        parse_verification(actual_stderr, actual_profile)
+
     must_fail(lambda: parse_calls("{}"), "success banner without benchmark result")
     must_fail(lambda: parse_verification("BENCH_VERIFY profile=glibc libc=2.44\n", "glibc"),
               "missing normal completion")
@@ -102,9 +133,20 @@ def main():
                         row["reported_value"] = 1.0
                     rows.append(row)
     validate_grid(rows, plan)
+    direct_index = validate_grid(copy.deepcopy(rows), plan)
+    for r in (1, 2):
+        for profile, seconds in (("glibc", 1.0), ("google", 4.0), ("hymalloc-1", 2.0)):
+            direct_index["programs", r, "cfrac", profile]["elapsed_s"] = seconds
+    host = {"plan": plan, "index": direct_index}
+    own_reference = paired(host, "programs", "cfrac", "hymalloc-1",
+                           lambda row: row["elapsed_s"], "google")
+    if not math.isclose(own_reference["log_ratio"], math.log(0.5)):
+        raise AssertionError("direct comparison did not use the selected reference")
     must_fail(lambda: validate_grid(rows[:-1], plan), "one missing planned run")
     must_fail(lambda: validate_grid([r for r in rows if r["profile"] != "mimalloc"], plan),
               "whole missing profile")
+    must_fail(lambda: validate_grid([r for r in rows if r["profile"] != "hymalloc-5"], plan),
+              "whole missing hymalloc budget")
     must_fail(lambda: validate_grid(rows + rows[-1:], plan), "duplicate result")
     changed = copy.deepcopy(rows)
     for row in changed:
@@ -124,6 +166,17 @@ def main():
     changed_manifest = copy.deepcopy(manifest)
     del changed_manifest["sha256"]["lib/libgoogle_tcmalloc.so"]
     must_fail(lambda: validate_manifest(changed_manifest), "missing competitor identity")
+    changed_manifest = copy.deepcopy(manifest)
+    del changed_manifest["sha256"]["lib/libhymalloc.so"]
+    must_fail(lambda: validate_manifest(changed_manifest), "missing hymalloc library identity")
+    changed_manifest = copy.deepcopy(manifest)
+    changed_manifest["hymalloc"]["source_tree"] = "0" * 40
+    must_fail(lambda: validate_manifest(changed_manifest), "wrong candidate source tree")
+    changed_manifest = copy.deepcopy(manifest)
+    changed_manifest["sha256"]["lib/libgoogle_tcmalloc.so"] = "0" * 64
+    must_fail(lambda: validate_fixed_files(changed_manifest,
+              (bundle / "metadata/fixed-manifest.json").read_bytes()),
+              "self-consistent replacement of a fixed competitor")
     planned = {"seed": 9101, "bundle_root": str(bundle), "out_root": str(out)}
     invocation = {
         "phase": "programs", "round": 1, "test": "cache-scratchN",

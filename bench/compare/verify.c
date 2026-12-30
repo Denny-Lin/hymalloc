@@ -122,8 +122,10 @@ wrapped_main (int argc, char **argv, char **envp)
                || strcmp (profile, "google-bg") == 0;
   int jemalloc = strcmp (profile, "jemalloc") == 0;
   int mimalloc = strcmp (profile, "mimalloc") == 0;
+  int hymalloc = strcmp (profile, "hymalloc-1") == 0
+                 || strcmp (profile, "hymalloc-5") == 0;
   int trim = strcmp (profile, "glibc-trim") == 0;
-  if (!google && !jemalloc && !mimalloc && !trim
+  if (!google && !jemalloc && !mimalloc && !hymalloc && !trim
       && strcmp (profile, "glibc") != 0
       && strcmp (profile, "glibc-same") != 0)
     fail ("unknown profile");
