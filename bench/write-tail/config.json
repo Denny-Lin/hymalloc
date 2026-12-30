@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "current": {
+    "commit": "3a51ff602eaba7f7cce2c70f0c8777978d090e04",
+    "version": "0.3.1-dev",
+    "src_tree": "9262a9773761689e1f516fc783a7a18c4f9532f4"
+  },
+  "old": {
+    "commit": "87fe0f33a5e4e1695d383a54165e89d63d89d611",
+    "version": "0.3.0",
+    "src_tree": "95fc6b0de5b6db313126ef76b873143b3874318f"
+  },
+  "fixed_bundle": {
+    "run_id": 52276457365,
+    "source_commit": "47d1998623298f56f5e30d0db7fbea710b13bb99",
+    "manifests": {
+      "x86_64": "c5257ffdc102a4b06aa7c693cde5fb013a6bfaf15a521b94d439a7fa05fa655c",
+      "aarch64": "58fee0a31eeab79d7a44868b095b511b6b01d1f275956cf364a293e5897586ba"
+    }
+  }
+}

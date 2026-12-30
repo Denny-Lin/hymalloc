@@ -1,0 +1,158 @@
+name: payload-write-tail
+
+on:
+  push:
+    branches: [base-test]
+    paths: [bench/write-tail/**, .github/workflows/write-tail.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build and verify ${{ matrix.os }} controls
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v7
+        with:
+          ref: 87fe0f33a5e4e1695d383a54165e89d63d89d611
+          path: old
+      - uses: actions/download-artifact@v8
+        with:
+          name: competitors-bundle-${{ matrix.os }}
+          run-id: 52276457365
+          github-token: ${{ github.token }}
+          path: fixed-package
+      - name: Unpack the fixed native runtime and benchmark executables
+        run: tar xzf fixed-package/competitors-bundle.tar.gz
+      - name: Build ordinary libraries, temporary variants and separate helpers
+        run: |
+          ulimit -c 0
+          python3 bench/write-tail/build.py
+      - name: Require correct providers, content and complete report rendering
+        run: |
+          ulimit -c 0
+          python3 bench/write-tail/check.py build-check
+      - name: Package the exact verified native files
+        run: tar czf payload-write.tar.gz bundle experiment
+      - uses: actions/upload-artifact@v7
+        with:
+          name: payload-write-bundle-${{ matrix.os }}
+          path: payload-write.tar.gz
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: payload-write-build-check-${{ matrix.os }}
+          path: |
+            experiment/metadata
+            experiment/manifest.json
+            build-check
+          if-no-files-found: warn
+          retention-days: 90
+
+  measure:
+    needs: build
+    name: ${{ matrix.os }}, VM ${{ matrix.vm }}
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        vm: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: payload-write-bundle-${{ matrix.os }}
+          path: package
+      - name: Record the native machine and common THP policy
+        env:
+          WRITE_VM: ${{ matrix.vm }}
+        run: |
+          tar xzf package/payload-write.tar.gz
+          echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          mkdir out
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import subprocess
+          machine = {
+              "architecture": platform.machine(), "uname": platform.uname()._asdict(),
+              "vm": int(os.environ["WRITE_VM"]), "mode": "madvise",
+              "lscpu": json.loads(subprocess.check_output(["lscpu", "--json"], text=True)),
+              "meminfo": Path("/proc/meminfo").read_text(),
+              "thp": Path("/sys/kernel/mm/transparent_hugepage/enabled").read_text(),
+              "thp_defrag": Path("/sys/kernel/mm/transparent_hugepage/defrag").read_text(),
+              "page_size": int(os.sysconf("SC_PAGESIZE")),
+              "image_os": os.environ.get("ImageOS", ""),
+              "image_version": os.environ.get("ImageVersion", ""),
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "source_commit": os.environ["GITHUB_SHA"],
+          }
+          Path("out/machine.json").write_text(json.dumps(machine, indent=2) + "\n")
+          PY
+      - name: Recheck providers and content on the measurement VM
+        run: |
+          ulimit -c 0
+          python3 bench/write-tail/check.py host-check
+      - name: Balanced 1% and 5% comparisons with the frozen current and v0.3.0
+        run: |
+          ulimit -c 0
+          python3 bench/write-tail/runner.py out --seed 930${{ matrix.vm }}
+      - name: Validate every raw record against the complete plan
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "bench/write-tail")
+          from results import load_host
+          host = load_host(Path("out"))
+          print("Validated", len(host["index"]), "payload-write invocations")
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: payload-write-results-${{ matrix.os }}-${{ matrix.vm }}
+          path: |
+            out
+            host-check
+          retention-days: 90
+
+  report:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: payload-write-results-*
+          path: all
+      - name: Check all six VMs and report throughput, tails and program regressions
+        run: python3 bench/write-tail/results.py all report | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: payload-write-report
+          path: report
+          if-no-files-found: error
+          retention-days: 90
