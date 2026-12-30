@@ -1,0 +1,167 @@
+name: diagnose-arm
+
+on:
+  push:
+    branches: [base-test]
+    paths: [bench/diagnose-arm/**, .github/workflows/diagnose-arm.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build and verify ARM diagnostic controls
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: 87fe0f33a5e4e1695d383a54165e89d63d89d611
+          path: old
+      - uses: actions/download-artifact@v8
+        with:
+          name: competitors-bundle-ubuntu-24.04-arm
+          run-id: 52276457365
+          github-token: ${{ github.token }}
+          path: fixed-package
+      - name: Reuse the validated common runtime and benchmark binaries
+        run: tar xzf fixed-package/competitors-bundle.tar.gz
+      - name: Build unmodified libraries and temporary controls
+        run: |
+          ulimit -c 0
+          python3 bench/diagnose-arm/build.py
+      - name: Build separate diagnostic helpers
+        run: |
+          mkdir diagnosis/bin
+          python3 bench/diagnose-arm/make-split-calls.py diagnosis/bin/split-calls.c
+          gcc -O2 -Wall -Wextra -Werror -fno-builtin -pthread \
+            -o diagnosis/bin/split-calls diagnosis/bin/split-calls.c
+          g++ -O3 -DNDEBUG -Wall -Wextra -Werror -std=c++17 -fno-builtin \
+            -o diagnosis/bin/split-large bench/diagnose-arm/split-large.cpp
+          gcc -O2 -Wall -Wextra -Werror -fPIC -shared \
+            -o diagnosis/bin/verify.so bench/diagnose-arm/verify.c -ldl -pthread
+          cp bench/diagnose-arm/split-large.cpp bench/diagnose-arm/verify.c diagnosis/metadata/
+          objdump -drwC bundle/bin/malloc-large > diagnosis/metadata/original-malloc-large.asm
+          objdump -drwC diagnosis/bin/split-large > diagnosis/metadata/split-large.asm
+          python3 bench/diagnose-arm/seal.py
+      - name: Require content, negative controls and complete report rendering
+        run: |
+          ulimit -c 0
+          python3 bench/diagnose-arm/check.py build-check
+      - name: Package the exact validated libraries and helpers
+        run: tar czf arm-diagnosis.tar.gz bundle diagnosis
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arm-diagnosis-bundle
+          path: arm-diagnosis.tar.gz
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: arm-diagnosis-build-check
+          path: |
+            diagnosis/metadata
+            diagnosis/manifest.json
+            build-check
+          if-no-files-found: warn
+          retention-days: 90
+
+  measure:
+    needs: build
+    name: ARM, THP ${{ matrix.mode }}, VM ${{ matrix.vm }}
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        mode: [madvise, always]
+        vm: [1, 2, 3, 4, 5]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: arm-diagnosis-bundle
+          path: package
+      - name: Set the policy and record this native ARM VM
+        env:
+          DIAG_MODE: ${{ matrix.mode }}
+          DIAG_VM: ${{ matrix.vm }}
+        run: |
+          tar xzf package/arm-diagnosis.tar.gz
+          echo "$DIAG_MODE" | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          mkdir out
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import subprocess
+          metadata = {
+              "architecture": platform.machine(), "uname": platform.uname()._asdict(),
+              "vm": int(os.environ["DIAG_VM"]), "mode": os.environ["DIAG_MODE"],
+              "lscpu": json.loads(subprocess.check_output(["lscpu", "--json"], text=True)),
+              "meminfo": Path("/proc/meminfo").read_text(),
+              "thp": Path("/sys/kernel/mm/transparent_hugepage/enabled").read_text(),
+              "thp_defrag": Path("/sys/kernel/mm/transparent_hugepage/defrag").read_text(),
+              "page_size": int(os.sysconf("SC_PAGESIZE")),
+              "image_os": os.environ.get("ImageOS", ""),
+              "image_version": os.environ.get("ImageVersion", ""),
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "source_commit": os.environ["GITHUB_SHA"],
+          }
+          Path("out/machine.json").write_text(json.dumps(metadata, indent=2) + "\n")
+          PY
+      - name: Recheck provider identities and diagnostic accounting on this VM
+        run: |
+          ulimit -c 0
+          python3 bench/diagnose-arm/check.py host-check
+      - name: Twelve balanced same-VM rounds against v0.3.0
+        run: |
+          ulimit -c 0
+          python3 bench/diagnose-arm/run.py out --rounds 12 --seed 920${{ matrix.vm }}
+      - name: Validate every planned result and its raw evidence
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "bench/diagnose-arm")
+          from results import load_host
+          host = load_host(Path("out"))
+          print("Validated", len(host["index"]), "diagnostic invocations")
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: arm-diagnosis-results-${{ matrix.mode }}-${{ matrix.vm }}
+          path: |
+            out
+            host-check
+          retention-days: 90
+
+  report:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: arm-diagnosis-results-*
+          path: all
+      - name: Validate all ten VMs and summarize the separate interventions
+        run: python3 bench/diagnose-arm/results.py all report | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arm-diagnosis-report
+          path: report
+          if-no-files-found: error
+          retention-days: 90
