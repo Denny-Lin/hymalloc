@@ -38,7 +38,10 @@ test "$(dpkg-deb -f "$deb" Architecture)" = "$arch"
 test "$(dpkg-deb -f "$deb" Multi-Arch)" = same
 dpkg-deb --info "$deb" > "$out/metadata/package-info.txt"
 dpkg-deb --contents "$deb" > "$out/metadata/package-files.txt"
-dpkg -i "$deb"
+# Minimal images skip most documentation. Include this package's files
+# so the integrity check covers the full installed package.
+doc_filter='--path-include=/usr/share/doc/libhymalloc0/*'
+dpkg "$doc_filter" -i "$deb"
 triplet=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
 lib=/usr/lib/$triplet/libhymalloc.so.0
 test "$(readlink "$lib")" = libhymalloc.so.0.4.0
@@ -75,11 +78,11 @@ for budget in default 10 50; do
 done
 HYMALLOC_VERBOSE=1 /bin/ls -d . >/dev/null 2> "$out/metadata/opt-in.log"
 test ! -s "$out/metadata/opt-in.log"
-dpkg -V libhymalloc0 > "$out/metadata/dpkg-verify.txt"
+dpkg -V libhymalloc0 2>&1 | tee "$out/metadata/dpkg-verify.txt"
 test ! -s "$out/metadata/dpkg-verify.txt"
 dpkg --purge libhymalloc0
 test ! -e "$lib"
-dpkg -i "$deb"
+dpkg "$doc_filter" -i "$deb"
 test "$(dpkg-query -W -f='${Version}' libhymalloc0)" = "$version"
 cp "$deb" "$out/"
 printf 'PASS %s %s %s: classified tests, source, installed provider, default/1%%/5%%, opt-in, purge/reinstall\n' \
