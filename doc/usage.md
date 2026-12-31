@@ -43,9 +43,8 @@ Ubuntu 22.04, Ubuntu 24.04 and Debian 12 on each architecture. See
 
 ## Ubuntu PPA
 
-Install from the [PPA](https://launchpad.net/~denny0707/+archive/ubuntu/hymalloc),
-then check which version is installed. The PPA remains on **v0.3.0** and is
-separate from the v0.4.0 GitHub release.
+The [PPA](https://launchpad.net/~denny0707/+archive/ubuntu/hymalloc) provides
+**v0.4.0** for amd64 and arm64 on Ubuntu 22.04, 24.04, 26.04 and 26.10.
 
 ```sh
 sudo add-apt-repository ppa:denny0707/hymalloc
